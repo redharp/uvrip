@@ -1,0 +1,15 @@
+[package]
+name = "uvrip-disc-keys"
+version.workspace = true
+# The metadata reader uses let chains, which require edition 2024.
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+uvrip-crypto = { path = "../crypto" }
+uvrip-diag = { path = "../diag" }

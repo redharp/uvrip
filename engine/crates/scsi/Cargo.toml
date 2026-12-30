@@ -1,0 +1,24 @@
+[package]
+name = "uvrip-scsi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Cargo inherits workspace lints as a group. Mirror Clippy settings here so
+# this crate can allow the platform FFI locally without changing the workspace.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+
+[dependencies]
+uvrip-drive-init = { path = "../drive-init" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

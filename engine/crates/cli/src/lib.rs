@@ -1,0 +1,479 @@
+//! `uvrip` CLI library exposing the NDJSON wire protocol, argument parser,
+//! `EngineBackend` trait, and command runner.
+
+#![forbid(unsafe_code)]
+
+pub mod args;
+pub mod diagnostics;
+mod display;
+pub mod drive_commands;
+mod help;
+pub mod key_commands;
+pub mod local_backend;
+pub mod protocol;
+mod rip_source;
+mod terminal;
+
+use std::io::Write;
+
+use uvrip_domain::TrackSelectionPolicy;
+
+use crate::args::{parse_args, Command};
+use crate::diagnostics::Recorder;
+use crate::protocol::{
+    CancelToken, DrivesResponse, EngineBackend, EngineError, ErrorFrame, NdjsonWriter,
+    ProtocolError, RipRequest, RipResultFrame, ScanOptions, ScanResultFrame,
+};
+use crate::terminal::Terminal;
+
+/// Executes a parsed CLI command against `backend`, writing JSON/NDJSON frames to `stdout`
+/// and human-readable error diagnostics to `stderr`, and returns the process exit code.
+pub fn execute_command<B, W, E>(
+    command: Command,
+    backend: &B,
+    stdout: &mut W,
+    stderr: &mut E,
+    cancel: &CancelToken,
+) -> i32
+where
+    B: EngineBackend,
+    W: Write,
+    E: Write,
+{
+    execute_command_with_diagnostics(
+        command,
+        backend,
+        stdout,
+        stderr,
+        cancel,
+        diagnostics::Options::default(),
+    )
+}
+
+/// Like [`execute_command`], sending engine diagnostics where `diagnostics` says.
+///
+/// A failure always carries its report: as `detail` on the NDJSON error frame and
+/// as extra lines after the message on `stderr`.
+pub fn execute_command_with_diagnostics<B, W, E>(
+    command: Command,
+    backend: &B,
+    stdout: &mut W,
+    stderr: &mut E,
+    cancel: &CancelToken,
+    diagnostics: diagnostics::Options,
+) -> i32
+where
+    B: EngineBackend,
+    W: Write,
+    E: Write,
+{
+    execute(command, backend, stdout, stderr, cancel, diagnostics, None)
+}
+
+fn execute<B: EngineBackend, W: Write, E: Write>(
+    command: Command,
+    backend: &B,
+    stdout: &mut W,
+    stderr: &mut E,
+    cancel: &CancelToken,
+    diagnostics: diagnostics::Options,
+    terminal: Option<Terminal>,
+) -> i32 {
+    let mut terminal = terminal.filter(|_| terminal::human_output(&command, &diagnostics));
+    if let Some(t) = &mut terminal {
+        t.live &= !diagnostics.verbose;
+    }
+    let recorder = Recorder::new(diagnostics, command.name());
+    let _events = recorder.install();
+    let recorder = &*recorder;
+    let is_ndjson = command.is_ndjson();
+    let result = match command {
+        Command::KeyOperation(options) => key_commands::run(&options, stdout, cancel),
+        Command::CaptureDrive {
+            device,
+            output,
+            pioneer_fingerprint,
+        } => drive_commands::capture::run(
+            &device,
+            output.as_deref(),
+            pioneer_fingerprint,
+            stdout,
+            cancel,
+        ),
+        Command::DriveInitialization(options) => drive_commands::run(&options, stdout, cancel),
+        Command::Help | Command::CommandHelp(_) => {
+            let topic = if let Command::CommandHelp(name) = command {
+                Some(name)
+            } else {
+                None
+            };
+            let text = help::render(topic, terminal.is_some_and(|t| t.color));
+            terminal::print(stdout, &text)
+        }
+        Command::Version => {
+            let _ = writeln!(stdout, "uvrip {}", env!("CARGO_PKG_VERSION"));
+            let _ = stdout.flush();
+            return 0;
+        }
+        Command::Drives { .. } => run_drives(backend, stdout, terminal),
+        Command::Scan {
+            device,
+            mock_titles,
+            ..
+        } => run_scan(
+            backend,
+            &device,
+            &ScanOptions { mock_titles },
+            cancel,
+            recorder,
+            stdout,
+            terminal,
+        ),
+        Command::Rip {
+            device,
+            title,
+            output,
+            keydb,
+            playlist,
+            expected_selection,
+            audio,
+            subtitles,
+            languages,
+            audio_pids,
+            subtitle_pids,
+            ..
+        } => {
+            let request = RipRequest {
+                device,
+                title_index: title,
+                output_dir: output,
+                keydb,
+                playlist,
+                expected_selection,
+                track_policy: TrackSelectionPolicy::from_flags(audio, subtitles, &languages),
+                audio_pids,
+                subtitle_pids,
+            };
+            run_rip(backend, &request, cancel, recorder, stdout, terminal)
+        }
+        Command::Compatibility { device, .. } => {
+            run_compatibility(backend, &device, stdout, terminal)
+        }
+        Command::Eject { json, device } => run_eject(&device, json, stdout),
+        Command::VerifyMkv { json, path } => run_verify_mkv(&path, json, stdout, terminal),
+    };
+
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            report_failure(
+                &err,
+                is_ndjson && terminal.is_none(),
+                recorder,
+                stdout,
+                stderr,
+                terminal,
+            );
+            err.exit_code()
+        }
+    }
+}
+
+/// Writes the terminal error frame and the stderr message for a failed command,
+/// each with the recorder's failure report. A cancellation gets no report.
+fn report_failure<W: Write, E: Write>(
+    err: &EngineError,
+    is_ndjson: bool,
+    recorder: &Recorder,
+    stdout: &mut W,
+    stderr: &mut E,
+    terminal: Option<Terminal>,
+) {
+    let cancelled = matches!(
+        err,
+        EngineError::Cancelled | EngineError::DriveInitCancelled(_)
+    );
+    if is_ndjson {
+        let mut writer = NdjsonWriter::new(&mut *stdout);
+        let _ = write_log_frames(&mut writer, recorder);
+        let detail = if cancelled {
+            None
+        } else {
+            recorder.failure_detail()
+        };
+        let _ = writer.write_frame(&ErrorFrame::from_engine_error(err).with_detail(detail));
+    }
+    if let Some(term) = terminal {
+        term.error(stderr, err, None);
+    } else {
+        let _ = writeln!(stderr, "{err}");
+    }
+    if !cancelled {
+        for line in recorder.failure_report() {
+            let _ = writeln!(
+                stderr,
+                "{}",
+                if terminal.is_some() {
+                    display::clean(&line)
+                } else {
+                    line
+                }
+            );
+        }
+    }
+    let _ = stderr.flush();
+}
+
+/// Parses raw arguments (excluding `argv[0]`) and executes them against `backend`.
+pub fn run_cli<B, W, E>(
+    raw_args: &[String],
+    backend: &B,
+    stdout: &mut W,
+    stderr: &mut E,
+    cancel: &CancelToken,
+) -> i32
+where
+    B: EngineBackend,
+    W: Write,
+    E: Write,
+{
+    run(raw_args, backend, stdout, stderr, cancel, None, |_| {})
+}
+
+/// Runs the standalone binary with automatic terminal detection. Library calls
+/// retain their existing output regardless of the destination writer.
+pub fn run_process(raw_args: &[String], watch_stdin: impl FnOnce(&CancelToken)) -> i32 {
+    let terminal = Terminal::detect();
+    let mut stdout = std::io::stdout().lock();
+    // Verbose worker threads can write diagnostics while the main thread waits.
+    let mut stderr = std::io::stderr();
+    let code = run(
+        raw_args,
+        &local_backend::HybridBackend::default(),
+        &mut stdout,
+        &mut stderr,
+        &CancelToken::new(),
+        terminal,
+        watch_stdin,
+    );
+    let _ = stdout.flush();
+    let _ = stderr.flush();
+    code
+}
+
+fn run(
+    raw_args: &[String],
+    backend: &impl EngineBackend,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    cancel: &CancelToken,
+    terminal: Option<Terminal>,
+    watch_stdin: impl FnOnce(&CancelToken),
+) -> i32 {
+    let parsed = diagnostics::Options::split_args(raw_args).and_then(|(options, rest)| {
+        let command = if terminal.is_some() && raw_args.is_empty() {
+            Command::Help
+        } else {
+            parse_args(&rest)?
+        };
+        Ok((command, options))
+    });
+    match parsed {
+        Ok((command, options)) => {
+            if command.cancel_on_stdin_eof() {
+                watch_stdin(cancel);
+            }
+            execute(command, backend, stdout, stderr, cancel, options, terminal)
+        }
+        Err(err) => {
+            if let Some(term) = terminal.filter(|_| {
+                !raw_args.iter().any(|s| {
+                    matches!(
+                        s.as_str(),
+                        "--json" | "--log-frames" | "--cancel-on-stdin-eof"
+                    )
+                })
+            }) {
+                term.error(stderr, &err, Some(raw_args));
+            } else {
+                let _ = writeln!(stderr, "{err}");
+            }
+            let _ = stderr.flush();
+            err.exit_code()
+        }
+    }
+}
+
+fn run_drives<B: EngineBackend, W: Write>(
+    backend: &B,
+    stdout: &mut W,
+    terminal: Option<Terminal>,
+) -> Result<(), EngineError> {
+    let drives = backend.drives()?;
+    if let Some(t) = terminal {
+        return terminal::print(
+            stdout,
+            &display::drives(
+                &drives,
+                t.color,
+                t.width,
+                local_backend::mock_mode_enabled(),
+            ),
+        );
+    }
+    let mut writer = NdjsonWriter::new(stdout);
+    writer.write_frame(&DrivesResponse { drives })?;
+    Ok(())
+}
+
+/// Writes the `log` frames queued since the last call. A no-op unless the
+/// caller asked for them, because older hosts reject unknown frame types.
+fn write_log_frames<W: Write>(
+    writer: &mut NdjsonWriter<W>,
+    recorder: &Recorder,
+) -> Result<(), ProtocolError> {
+    for frame in recorder.take_frames() {
+        writer.write_frame(&frame)?;
+    }
+    Ok(())
+}
+
+fn run_scan<B: EngineBackend, W: Write>(
+    backend: &B,
+    device: &str,
+    options: &ScanOptions,
+    cancel: &CancelToken,
+    recorder: &Recorder,
+    stdout: &mut W,
+    terminal: Option<Terminal>,
+) -> Result<(), EngineError> {
+    if let Some(t) = terminal {
+        let output = t.progress(stdout, recorder, |progress| {
+            backend.scan_with_metadata(device, options, cancel, progress)
+        })?;
+        let source = if local_backend::should_use_mock_for_device(device, options.mock_titles) {
+            "mock://"
+        } else {
+            device
+        };
+        return terminal::print(stdout, &display::scan(source, &output, t.color, t.width));
+    }
+    let mut writer = NdjsonWriter::new(stdout);
+    let output = backend.scan_with_metadata(device, options, cancel, &mut |frame| {
+        recorder.note_progress(&frame);
+        write_log_frames(&mut writer, recorder)?;
+        writer.write_frame(&frame).map(|_| ())
+    })?;
+    write_log_frames(&mut writer, recorder)?;
+    let mut frame = ScanResultFrame::with_disc_name(output.disc_name, output.titles);
+    frame.supports_playlist = !output.selection_ids.is_empty();
+    frame.selection_ids = output.selection_ids;
+    frame.tracks = output.tracks;
+    writer.write_frame(&frame)?;
+    Ok(())
+}
+
+fn run_rip<B: EngineBackend, W: Write>(
+    backend: &B,
+    request: &RipRequest,
+    cancel: &CancelToken,
+    recorder: &Recorder,
+    stdout: &mut W,
+    terminal: Option<Terminal>,
+) -> Result<(), EngineError> {
+    if let Some(t) = terminal {
+        let path = t.progress(stdout, recorder, |progress| {
+            backend.rip(request, cancel, progress)
+        })?;
+        let simulated = local_backend::should_use_mock_for_device(&request.device, None);
+        return terminal::print(stdout, &display::rip(&path, t.color, t.width, simulated));
+    }
+    let mut writer = NdjsonWriter::new(stdout);
+    let output_path = backend.rip(request, cancel, &mut |frame| {
+        recorder.note_progress(&frame);
+        write_log_frames(&mut writer, recorder)?;
+        writer.write_frame(&frame).map(|_| ())
+    })?;
+    write_log_frames(&mut writer, recorder)?;
+    writer.write_frame(&RipResultFrame::new(output_path.to_string_lossy()))?;
+    Ok(())
+}
+
+fn run_compatibility<B: EngineBackend, W: Write>(
+    backend: &B,
+    device: &str,
+    stdout: &mut W,
+    terminal: Option<Terminal>,
+) -> Result<(), EngineError> {
+    let info = backend.compatibility(device)?;
+    if let Some(t) = terminal {
+        return terminal::print(stdout, &display::compatibility(&info, t.color, t.width));
+    }
+    let mut writer = NdjsonWriter::new(stdout);
+    writer.write_frame(&info)?;
+    Ok(())
+}
+
+fn run_eject<W: Write>(device: &str, json: bool, stdout: &mut W) -> Result<(), EngineError> {
+    uvrip_scsi::eject_media(device).map_err(|error| {
+        let message = format!("Could not eject {device}: {error}");
+        match error.kind() {
+            std::io::ErrorKind::InvalidInput => EngineError::InvalidArguments(message),
+            std::io::ErrorKind::WouldBlock => EngineError::DriveBusy(message),
+            std::io::ErrorKind::PermissionDenied => EngineError::DeviceAccessDenied(message),
+            _ => EngineError::ReadError(message),
+        }
+    })?;
+    if json {
+        let mut writer = NdjsonWriter::new(stdout);
+        writer.write_frame(&serde_json::json!({ "device": device, "ejected": true }))?;
+    } else {
+        writeln!(stdout, "Ejected {}", display::clean(device))
+            .map_err(|err| EngineError::ReadError(err.to_string()))?;
+    }
+    Ok(())
+}
+
+fn run_verify_mkv<W: Write>(
+    path: &std::path::Path,
+    json: bool,
+    stdout: &mut W,
+    terminal: Option<Terminal>,
+) -> Result<(), EngineError> {
+    let report = uvrip_mkv_verify::verify_mkv_file(path)
+        .map_err(|err| EngineError::ReadError(err.to_string()))?;
+    if let Some(t) = terminal {
+        terminal::print(stdout, &display::verify(path, &report, t.color, t.width))?;
+    } else if json {
+        let mut writer = NdjsonWriter::new(stdout);
+        writer.write_frame(&report)?;
+    } else if report.passed {
+        writeln!(
+            stdout,
+            "PASS: {} ({} track(s))",
+            path.display(),
+            report.tracks.len()
+        )
+        .map_err(|err| EngineError::MuxError(err.to_string()))?;
+    } else {
+        writeln!(
+            stdout,
+            "FAIL: {} ({} issue(s))",
+            path.display(),
+            report.issues.len()
+        )
+        .map_err(|err| EngineError::MuxError(err.to_string()))?;
+        for issue in &report.issues {
+            writeln!(stdout, "  - {issue:?}")
+                .map_err(|err| EngineError::MuxError(err.to_string()))?;
+        }
+    }
+    if report.passed {
+        Ok(())
+    } else {
+        Err(EngineError::MuxError(format!(
+            "MKV verification failed with {} issue(s)",
+            report.issues.len()
+        )))
+    }
+}

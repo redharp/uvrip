@@ -1,0 +1,42 @@
+//! Unprivileged optical transport contracts, per-drive mutual-exclusion leases,
+//! OS transfer-limit clamping, 6-stage scratched-disc recovery, and rip coordination.
+
+#![deny(unsafe_code)]
+
+pub mod coordinator;
+pub mod io_contract;
+pub mod lease;
+pub mod ledger;
+pub mod limits;
+#[allow(unsafe_code)]
+mod platform;
+pub mod recovery;
+
+pub use coordinator::{
+    probe_publication_mode, publish_file_no_clobber, CancelFlag, CoordinatorError, MountBudget,
+    PartialFileGuard, PublicationMode, RipCoordinator, RipJobGuard, SpaceReservationGuard,
+    StorageError, StorageReservationTracker, DEFAULT_HEADROOM_BYTES, DEFAULT_MAX_CONCURRENT_RIPS,
+};
+pub use io_contract::{
+    validate_transfer_length, OpticalReadTransport, RawReadOutcome, ReadFlags, SenseCode,
+    SpeedPreset, TransportError,
+};
+pub use lease::{DriveKey, DriveLeaseGuard, DriveLeaseRegistry, LeaseError, LeaseKind};
+pub use ledger::{CombinedReservationGuard, SpaceLedger, VolumeReservationRequest};
+pub use limits::{
+    clamp_linux_transfer, clamp_macos_transfer, clamp_windows_transfer, decode_wdk_ioctl_access,
+    parse_max_hw_sectors_kb, round_down_to_sector, AdapterLimits, DaClaimOutcome, DaUnmountOutcome,
+    ExclusiveAccessOutcome, LimitsError, MacOsAcquireError, MacOsAcquirePlan, MacOsAcquireStep,
+    WdkIoctlAccess, IOCTL_CDROM_SET_SPEED, IOCTL_SCSI_PASS_THROUGH_DIRECT,
+    IOCTL_STORAGE_CHECK_VERIFY2, IOCTL_STORAGE_QUERY_PROPERTY, LINUX_UDEV_RULE,
+    MACOS_MAX_TRANSFER_BYTES, MACOS_MIN_TRANSFER_BYTES, OPTICAL_SECTOR_BYTES,
+};
+#[cfg(target_os = "macos")]
+pub use platform::resolve_macos_mountpoint;
+pub use platform::{probe_filesystem_space, FilesystemSpace};
+pub use recovery::{
+    BlockIntegrityVerifier, Crc32SectorVerifier, DamageCause, DamageMap, DamageRange, ExtentRange,
+    NoopIntegrityVerifier, RecoveredRead, RecoveringReader, RecoveryConfig, RecoveryError,
+    RecoveryMode, RecoveryStats, BD_ECC_BLOCK_SECTORS, DEFAULT_CHUNK_SECTORS, DEFAULT_MAX_RESETS,
+    DEFAULT_MAX_RETRIES, DVD_ECC_BLOCK_SECTORS, MIN_DISPLACEMENT_SEEK_SECTORS,
+};

@@ -1,0 +1,19 @@
+[package]
+name = "uvrip-udf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uvrip-bdmv-mux = { path = "../bdmv-mux" }
+uvrip-transport = { path = "../transport" }
+thiserror.workspace = true
+
+[dev-dependencies]
+crc32fast.workspace = true
+uvrip-mkv-verify = { path = "../mkv-verify" }
+uvrip-testgen = { path = "../testgen" }

@@ -1,0 +1,34 @@
+[package]
+name = "uvrip-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uvrip"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+uvrip-bdmv-mux = { path = "../bdmv-mux" }
+uvrip-diag = { path = "../diag" }
+uvrip-domain = { path = "../domain" }
+uvrip-mkv-verify = { path = "../mkv-verify" }
+uvrip-disc-keys = { path = "../disc-keys" }
+uvrip-drive-init = { path = "../drive-init" }
+uvrip-playlist = { path = "../playlist" }
+uvrip-scsi = { path = "../scsi" }
+uvrip-transport = { path = "../transport" }
+uvrip-udf = { path = "../udf" }
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+crc32fast.workspace = true
+uvrip-testgen = { path = "../testgen" }

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="340" viewBox="0 0 920 340" role="img" aria-labelledby="title desc">
+  <title id="title">UVRIP scans a simulated disc</title>
+  <desc id="desc">The suggested title is index 0, a 90-minute feature with 16 chapters. Title 1 is 30 minutes and 30 seconds long with 6 chapters.</desc>
+  <defs>
+    <linearGradient id="edge" x2="1" y2="1">
+      <stop stop-color="#a7bf43"/>
+      <stop offset=".4" stop-color="#383447"/>
+      <stop offset="1" stop-color="#9361ff"/>
+    </linearGradient>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#11121a"/>
+      <stop offset=".75" stop-color="#0c0c14"/>
+      <stop offset="1" stop-color="#171128"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="918" height="338" rx="17" fill="url(#bg)" stroke="url(#edge)" stroke-width="2"/>
+  <g fill="#a6a4b9" font-family="'SFMono-Regular',Consolas,'Liberation Mono','DejaVu Sans Mono',monospace">
+    <g transform="translate(25 23)">
+      <circle r="5.5" fill="#bc90ff"/>
+      <circle cx="19" r="5.5" fill="#eeebad"/>
+      <circle cx="38" r="5.5" fill="#cbfb53"/>
+    </g>
+    <text x="460" y="28" font-size="14" text-anchor="middle">uvrip · scan</text>
+    <g transform="translate(861 10) scale(2)" shape-rendering="crispEdges">
+      <path fill="#cefa52" d="M2 1h4v1h1v2h4V2h1V1h4v1h1v4h1v4h-2v1H2v-1H0V6h1V2h1z"/>
+      <path fill="#11121a" d="M3 3h2v2H3zM13 3h2v2h-2zM5 7h1v1h6V7h1v2H5z"/>
+      <path fill="#ff99cb" d="M1 7h2v1H1zM15 7h2v1h-2z"/>
+    </g>
+    <path d="M2 45h916" stroke="#2a2938"/>
+    <g font-size="17" fill="#f4f3fb">
+      <text x="31" y="81"><tspan fill="#bf98ff" font-weight="bold">$ </tspan>uvrip scan --device mock:// --mock-titles 2</text>
+      <text x="31" y="122" font-weight="bold"><tspan fill="#c8fa47">UVRIP</tspan>&#160;&#160;<tspan fill="#a6a4b9">/</tspan>&#160;&#160;2 titles</text>
+      <text x="31" y="156"><tspan fill="#aaaabe">&#160;&#160;Source&#160;&#160;&#160;&#160;&#160;&#160;</tspan>mock://</text>
+      <text x="31" y="196" fill="#aaaabe">&#160;&#160;Index&#160;&#160;Duration&#160;&#160;&#160;&#160;&#160;&#160;&#160;Size&#160;&#160;Chapters&#160;&#160;Playlist&#160;&#160;&#160;&#160;Title</text>
+      <text x="31" y="222"><tspan fill="#c8fa47" font-weight="bold">&#160;&#160;* 0&#160;&#160;&#160;&#160;01:30:00&#160;&#160;&#160;29.8 GiB&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;16&#160;&#160;00000.mpls&#160;&#160;</tspan>Synthetic Feature Title 001</text>
+      <text x="31" y="248"><tspan font-weight="bold">&#160;&#160;&#160;&#160;1&#160;&#160;&#160;&#160;00:30:30&#160;&#160;&#160;&#160;3.7 GiB&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;6&#160;&#160;00001.mpls&#160;&#160;</tspan>Synthetic Feature Title 002</text>
+      <text x="31" y="285"><tspan fill="#c8fa47" font-weight="bold">&#160;&#160;*&#160;&#160;</tspan>Suggested title</text>
+      <text x="31" y="311"><tspan font-weight="bold">&#160;&#160;Next&#160;&#160;</tspan>uvrip rip --device mock:// --title 0 --output ./rips</text>
+    </g>
+  </g>
+</svg>

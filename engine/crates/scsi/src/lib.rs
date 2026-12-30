@@ -1,0 +1,358 @@
+//! Synchronous native SCSI pass-through for an optical drive on Windows (SPTI)
+//! and Linux (`SG_IO`).
+
+#![deny(unsafe_code)]
+
+use std::io;
+
+use uvrip_drive_init::scsi::{ScsiRequest, ScsiResponse, ScsiTransport};
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux;
+#[cfg(any(windows, test))]
+mod packet;
+#[cfg(any(windows, target_os = "linux", test))]
+mod request;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows;
+
+/// Name of the native SCSI pass-through transport compiled for this target.
+#[cfg(windows)]
+pub const TRANSPORT_NAME: &str = "windows_spti";
+/// Name of the native SCSI pass-through transport compiled for this target.
+#[cfg(target_os = "linux")]
+pub const TRANSPORT_NAME: &str = "linux_sgio";
+/// Name of the native SCSI pass-through transport compiled for this target.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub const TRANSPORT_NAME: &str = "unsupported";
+
+/// Controls the commands allowed on an optical device session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessMode {
+    /// Allows only standard discovery commands. Windows still requires native
+    /// read/write handle permissions for the pass-through IOCTL; Linux opens
+    /// the device read-only without taking a session reservation.
+    ReadOnly,
+    /// Allows standard discovery and the fixed Pioneer firmware identity
+    /// commands. Reserves the optical drive because the identity fallback
+    /// can change a volatile mapping on the device.
+    Discovery,
+    /// Reserves a drive but permits only standard discovery and the two
+    /// direct Pioneer fingerprint reads. No mapping or data-out commands.
+    Fingerprint,
+    /// Reserves the optical device for one read-write session at a time.
+    ReadWrite,
+}
+
+/// Read-only snapshot of a locally attached optical drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpticalDriveInfo {
+    pub letter: char,
+    pub device: String,
+    pub vendor: String,
+    pub product: String,
+    pub revision: String,
+    pub volume_label: String,
+    pub has_media: bool,
+    /// `false` when the drive did not answer the listing probes in time.
+    pub responsive: bool,
+}
+
+/// Enumerates locally attached optical drives.
+///
+/// On Windows (`A:`..`Z:`), collects non-destructive `GetVolumeInformationW`
+/// media labels and read-only INQUIRY. On Linux (`/sys/block/sr*`), reads
+/// sysfs attributes and mount state with a read-only INQUIRY fallback.
+#[must_use]
+pub fn list_optical_drives() -> Vec<OpticalDriveInfo> {
+    #[cfg(windows)]
+    {
+        windows::list_optical_drives()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::list_optical_drives()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Returns the OS volume label for a Windows optical drive path such as
+/// `E:`, `E:\`, `E:\BDMV`, or `\\.\E:`.
+#[must_use]
+pub fn volume_label_for_path(path: &str) -> Option<String> {
+    let letter = extract_windows_drive_letter(path)?;
+    #[cfg(windows)]
+    {
+        windows::volume_label_for_letter(letter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = letter;
+        None
+    }
+}
+
+/// Opens the tray of an optical drive, or releases its disc.
+///
+/// Returns [`io::ErrorKind::WouldBlock`] while another `UVRIP` session
+/// holds the drive, so a read in progress is never interrupted.
+pub fn eject_media(device: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let letter = extract_windows_drive_letter(device).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a Windows optical drive letter such as D:",
+            )
+        })?;
+        windows::eject(letter)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::eject(device)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        eject_with_system_tool(device.trim())
+    }
+}
+
+#[cfg(not(windows))]
+fn eject_with_system_tool(device: &str) -> io::Result<()> {
+    // An absolute device node can never be read as an option by the tool.
+    if !device.starts_with("/dev/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an optical device node such as /dev/sr0",
+        ));
+    }
+    let (tool, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("diskutil", &["eject"])
+    } else {
+        ("eject", &[])
+    };
+    let output = std::process::Command::new(tool)
+        .args(args)
+        .arg(device)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    Err(io::Error::other(format!(
+        "{tool} could not eject {device}: {}",
+        detail.trim()
+    )))
+}
+
+/// Extracts an ASCII uppercase drive letter from Windows drive or nested paths
+/// (`E:`, `E:\`, `E:\BDMV`, `E:/BDMV`, `\\.\E:`).
+#[must_use]
+pub fn extract_windows_drive_letter(path: &str) -> Option<u8> {
+    let trimmed = path.trim();
+    let bytes = trimmed.as_bytes();
+    match bytes {
+        [letter, b':']
+        | [letter, b':', b'\\' | b'/', ..]
+        | [b'\\', b'\\', b'.', b'\\', letter, b':']
+        | [b'\\', b'\\', b'.', b'\\', letter, b':', b'\\', ..]
+            if letter.is_ascii_alphabetic() =>
+        {
+            Some(letter.to_ascii_uppercase())
+        }
+        _ => None,
+    }
+}
+
+/// Parses vendor, product, and revision strings from a Windows
+/// `STORAGE_DEVICE_DESCRIPTOR` buffer returned by `IOCTL_STORAGE_QUERY_PROPERTY`.
+#[must_use]
+pub fn parse_storage_device_descriptor(buf: &[u8]) -> Option<(String, String, String)> {
+    if buf.len() < 28 {
+        return None;
+    }
+    let read_cstr = |offset_field: usize| -> String {
+        let off = u32::from_le_bytes(
+            buf[offset_field..offset_field + 4]
+                .try_into()
+                .unwrap_or([0; 4]),
+        ) as usize;
+        if off == 0 || off >= buf.len() {
+            return String::new();
+        }
+        let slice = &buf[off..];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..end]).trim().to_owned()
+    };
+    let vendor = read_cstr(12);
+    let product = read_cstr(16);
+    let revision = read_cstr(20);
+    if vendor.is_empty() && product.is_empty() {
+        return None;
+    }
+    Some((vendor, product, revision))
+}
+
+/// A single, continuously held optical handle for the lifetime of the session.
+pub struct NativeScsiDevice {
+    #[cfg(windows)]
+    device: windows::OpticalHandle,
+    #[cfg(target_os = "linux")]
+    device: linux::OpticalHandle,
+    #[cfg(any(windows, target_os = "linux"))]
+    mode: AccessMode,
+}
+
+impl NativeScsiDevice {
+    /// Opens an optical drive by Windows drive letter (such as `D:`) or Linux
+    /// optical device path (such as `/dev/sr0`, `/dev/sg0`, or a `/dev/`
+    /// symlink resolving to one).
+    ///
+    /// Opening in discovery or read-write mode returns
+    /// [`io::ErrorKind::WouldBlock`] if another `UVRIP` session holds the
+    /// device reservation.
+    pub fn open(device: &str, mode: AccessMode) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let device = windows::OpticalHandle::open(normalize_drive_letter(device)?, mode)?;
+            Ok(Self { device, mode })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let device = linux::OpticalHandle::open(device, mode)?;
+            Ok(Self { device, mode })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (device, mode);
+            Err(unsupported())
+        }
+    }
+}
+
+impl ScsiTransport for NativeScsiDevice {
+    type Error = io::Error;
+
+    fn execute(&mut self, request: ScsiRequest<'_>) -> io::Result<ScsiResponse> {
+        #[cfg(windows)]
+        {
+            let mut packet = packet::PassThroughPacket::new(self.mode, &request)?;
+            let returned = self.device.submit(packet.buffer_mut())?;
+            packet.decode(returned)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.device.execute(self.mode, &request)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = request;
+            Err(unsupported())
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "native optical SCSI pass-through is available only on Windows and Linux",
+    )
+}
+
+#[cfg(any(windows, test))]
+fn normalize_drive_letter(device: &str) -> io::Result<u8> {
+    match device.as_bytes() {
+        [letter, b':']
+        | [letter, b':', b'\\' | b'/']
+        | [b'\\', b'\\', b'.', b'\\', letter, b':']
+            if letter.is_ascii_alphabetic() =>
+        {
+            Ok(letter.to_ascii_uppercase())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a Windows optical drive letter such as D:",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_drive_letter_without_accepting_arbitrary_device_paths() {
+        for path in ["d:", "D:\\", "d:/", r"\\.\d:"] {
+            assert_eq!(normalize_drive_letter(path).unwrap(), b'D');
+        }
+        for path in [
+            "D",
+            " D:",
+            "D:\0",
+            "1:",
+            "Ｄ:",
+            r"D:\some-folder",
+            "D:/some-folder",
+            r"\\.\D:\",
+            r"\\.\PhysicalDrive0",
+            r"\\.\CdRom0",
+            r"\\?\GLOBALROOT\Device\CdRom0",
+            r"\\server\D:",
+        ] {
+            assert_eq!(
+                normalize_drive_letter(path).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_drive_letter_from_root_and_nested_bdmv_paths() {
+        assert_eq!(extract_windows_drive_letter("e:"), Some(b'E'));
+        assert_eq!(extract_windows_drive_letter(r"E:\"), Some(b'E'));
+        assert_eq!(extract_windows_drive_letter(r"e:\BDMV"), Some(b'E'));
+        assert_eq!(extract_windows_drive_letter("E:/BDMV/PLAYLIST"), Some(b'E'));
+        assert_eq!(extract_windows_drive_letter(r"\\.\d:"), Some(b'D'));
+        assert_eq!(extract_windows_drive_letter("/dev/sr0"), None);
+        assert_eq!(extract_windows_drive_letter("windows-abcdef"), None);
+    }
+
+    #[test]
+    fn parses_windows_storage_device_descriptor_strings() {
+        let mut buf = vec![0u8; 96];
+        buf[0..4].copy_from_slice(&36u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&96u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&40u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&56u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&80u32.to_le_bytes());
+        buf[40..48].copy_from_slice(b"PIONEER\0");
+        buf[56..71].copy_from_slice(b"BD-RW BDR-X13U\0");
+        buf[80..85].copy_from_slice(b"1.01\0");
+
+        let parsed = parse_storage_device_descriptor(&buf).expect("parse descriptor");
+        assert_eq!(
+            parsed,
+            (
+                "PIONEER".to_string(),
+                "BD-RW BDR-X13U".to_string(),
+                "1.01".to_string()
+            )
+        );
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[test]
+    fn native_open_reports_an_unsupported_platform() {
+        assert!(matches!(
+            NativeScsiDevice::open("D:", AccessMode::ReadOnly),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported
+        ));
+    }
+}

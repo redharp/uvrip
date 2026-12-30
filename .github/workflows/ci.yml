@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  RUST_MSRV: "1.88.0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  engine:
+    name: Engine (${{ matrix.platform }})
+    if: github.server_url == 'https://github.com'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: ubuntu-latest
+            binary: uvrip
+          - platform: Windows
+            runner: windows-latest
+            binary: uvrip.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+      - name: Cache Cargo dependencies and builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            engine/target
+          key: uvrip-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('engine/Cargo.lock', 'engine/**/Cargo.toml') }}
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Lint all targets
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Build release CLI
+        run: cargo build --release --locked -p uvrip-cli --bin uvrip
+      - name: Check the release executable against the demo
+        shell: python
+        env:
+          UVRIP_BIN: ${{ matrix.binary }}
+        run: |
+          import json, os, pathlib, subprocess
+          binary = pathlib.Path("target/release") / os.environ["UVRIP_BIN"]
+          scan = subprocess.check_output(
+              [binary, "scan", "--device", "mock://", "--mock-titles", "2", "--json"],
+              text=True,
+          )
+          frames = [json.loads(line) for line in scan.splitlines()]
+          assert frames[-1]["type"] == "result" and frames[-1]["v"] == 1, frames
+          assert [t["index"] for t in frames[-1]["titles"]] == [0, 1], frames
+          assert any(f["type"] == "progress" for f in frames), frames
+      - name: Save tested CLI
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uvrip-${{ runner.os }}-${{ runner.arch }}
+          path: engine/target/release/${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 7
+
+  msrv:
+    name: Minimum Rust version
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check all targets on Rust ${{ env.RUST_MSRV }}
+        working-directory: engine
+        run: |
+          rustup toolchain install "$RUST_MSRV" --profile minimal --no-self-update
+          rustup run "$RUST_MSRV" cargo check --workspace --locked --all-targets
+
+  staging:
+    name: Staging (Linux)
+    if: github.server_url != 'https://github.com'
+    runs-on: ${{ vars.UVRIP_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up isolated toolchains on the shared runner
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
+          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+          rustup toolchain install "$RUST_MSRV" --profile minimal --no-self-update
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          dirname "$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)" >> "$GITHUB_PATH"
+      - name: Check, test and build
+        run: make lint test build
+      - name: Check the minimum Rust version
+        working-directory: engine
+        run: rustup run "$RUST_MSRV" cargo check --workspace --locked --all-targets

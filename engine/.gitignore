@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.mkv
+*.mkv.partial
+*.m2ts
+*.iso
+*.bin
+*.jsonl
+.DS_Store
