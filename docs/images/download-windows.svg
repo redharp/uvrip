@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="148" height="48" viewBox="0 0 148 48" role="img" aria-labelledby="title">
+  <title id="title">Download UVRIP for Windows x64 (ZIP)</title>
+  <rect x=".5" y=".5" width="147" height="47" rx="11" fill="#131620" stroke="#444c60"/>
+  <path fill="#c8fa47" d="M13 14h9v9h-9zM24 14h9v9h-9zM13 25h9v9h-9zM24 25h9v9h-9z"/>
+  <g font-family="Arial, Liberation Sans, sans-serif">
+    <text x="44" y="22" font-size="15" font-weight="bold" fill="#f6f8ff">Windows</text>
+    <text x="44" y="36" font-size="11" fill="#c9cfe0">x64 · ZIP</text>
+  </g>
+  <path d="M128 16v11m-5-5 5 5 5-5m-12 7v3h14v-3" fill="none" stroke="#c8fa47" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

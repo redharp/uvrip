@@ -10,38 +10,47 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#try-it-without-a-disc">Demo</a> &nbsp;·&nbsp;
-  <a href="#choose-your-tracks">Tracks</a> &nbsp;·&nbsp;
-  <a href="#use-it-in-a-script">Scripts</a> &nbsp;·&nbsp;
+  <a href="https://github.com/redharp/uvrip/releases/download/v0.1.0/uvrip-v0.1.0-windows-x86_64.zip"><img src="docs/images/download-windows.svg" width="148" alt="Download UVRIP for Windows x64 (ZIP)"></a> &nbsp;
+  <a href="https://github.com/redharp/uvrip/releases/download/v0.1.0/uvrip-v0.1.0-linux-x86_64.tar.gz"><img src="docs/images/download-linux.svg" width="148" alt="Download UVRIP for Linux x64 (tar.gz)"></a><br>
+  <sub><a href="https://github.com/redharp/uvrip/releases/tag/v0.1.0">v0.1.0 release notes</a> &nbsp;·&nbsp; <a href="https://github.com/redharp/uvrip/releases/download/v0.1.0/SHA256SUMS">SHA-256 checksums</a></sub>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#try-it-without-a-disc">Demo</a> ·
+  <a href="#choose-your-tracks">Tracks</a> ·
+  <a href="#use-it-in-a-script">Scripts</a> ·
   <a href="engine/README.md">Guide</a>
 </p>
 
 ## Quick start
 
-With [Rust 1.88 or newer](https://rustup.rs/) installed, run this from the repository root.
+Download the package above, extract it, and open a terminal in the folder containing UVRIP. Scan your disc, then use the title number you want to save. These examples use title `0`.
 
-```sh
-cargo install --locked --path engine/crates/cli
-```
-
-Find your drive with `uvrip drives`. Scan the disc, then pick a title by its index. Here’s title `0` on Windows drive `E:`.
+**Windows · PowerShell**
 
 ```powershell
-uvrip scan --device E:
-uvrip rip --device E: --title 0 --output ./rips
+.\uvrip.exe scan --device E:
+.\uvrip.exe rip --device E: --title 0 --output ./rips
+```
+
+**Linux · Terminal**
+
+```sh
+./uvrip scan --device /dev/sr0
+./uvrip rip --device /dev/sr0 --title 0 --output ./rips
 ```
 
 Your movie lands in **`./rips/title_00.mkv`** with all audio and subtitle tracks. UVRIP won’t overwrite an existing file.
 
-On Linux, swap `E:` for `/dev/sr0`. The same commands work with a folder containing `BDMV/` or a UDF disc image.
+**Need your drive name?** Run `.\uvrip.exe drives` or `./uvrip drives`. You can also pass a folder containing `BDMV/` or a UDF disc image to `--device`.
 
 > [!NOTE]
 > Protected discs need your own [local keys](engine/README.md#local-keys). Check [drive support](engine/README.md#optical-drives) for LG and Pioneer firmware compatibility.
 
 ## Try it without a disc
 
-Give it a spin with two simulated titles. No drive or key files required.
+Give it a spin with two simulated titles. No drive or key files required. The examples below use `uvrip` for short. From the extracted folder, use `.\uvrip.exe` on Windows or `./uvrip` on Linux.
 
 ```sh
 uvrip scan --device mock:// --mock-titles 2
@@ -125,6 +134,12 @@ Add `--json` for a machine-readable report. UVRIP checks the Matroska structure.
 
 <details>
 <summary><strong>Build, test, and contribute</strong></summary>
+
+To install from source, run this from the repository root with [Rust 1.88 or newer](https://rustup.rs/).
+
+```sh
+cargo install --locked --path engine/crates/cli
+```
 
 The Rust workspace lives in [engine/](engine/). Run the checks from the repository root with Make, rustfmt, and Clippy. The tests generate their own media.
 
