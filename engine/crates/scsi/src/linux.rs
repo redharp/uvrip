@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    ffi::{c_void, CString},
+    ffi::{c_void, CString, OsString},
     fs, io,
     mem::{offset_of, MaybeUninit},
     os::{
@@ -9,10 +9,15 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
-    time::Duration,
+    sync::{mpsc, Arc},
+    thread,
+    time::{Duration, Instant},
 };
 
-use uvrip_drive_init::scsi::{DataTransfer, ScsiRequest, ScsiResponse, ScsiTransport};
+use uvrip_drive_init::scsi::{
+    has_benign_driver_status, DataTransfer, ScsiRequest, ScsiResponse, ScsiTransport,
+};
+use uvrip_transport::limits::{parse_max_hw_sectors_kb, AdapterLimits, DEFAULT_TRANSFER_CAP_BYTES};
 
 use crate::{
     request::{validate_request, TransferDirection, CDB_CAPACITY, SENSE_CAPACITY},
@@ -24,8 +29,12 @@ const SG_DXFER_NONE: libc::c_int = -1;
 const SG_DXFER_TO_DEV: libc::c_int = -2;
 const SG_DXFER_FROM_DEV: libc::c_int = -3;
 const CDROMEJECT: libc::Ioctl = 0x5309;
+const CDROM_DRIVE_STATUS: libc::Ioctl = 0x5326;
 const CDROM_LOCKDOOR: libc::Ioctl = 0x5329;
+const CDSL_CURRENT: libc::c_ulong = libc::c_int::MAX as libc::c_ulong;
+const CDS_DISC_OK: libc::c_int = 4;
 const MAX_TIMEOUT_MS: u32 = 120_000;
+const DRIVE_PROBE_DEADLINE: Duration = Duration::from_secs(4);
 
 /// Mirrors `sg_io_hdr_t` from `/usr/include/scsi/sg.h`.
 #[repr(C)]
@@ -69,44 +78,61 @@ impl DeviceKind {
     }
 }
 
+#[derive(Debug)]
+struct VerifiedOpticalFd {
+    kind: DeviceKind,
+    major: u32,
+    minor: u32,
+    sys_device: PathBuf,
+    reservation_key: Vec<u8>,
+}
+
 pub(super) struct OpticalHandle {
     fd: OwnedFd,
     kind: DeviceKind,
+    major: u32,
+    minor: u32,
+    sys_device: PathBuf,
     _reservation: Option<OwnedFd>,
 }
 
 impl OpticalHandle {
     pub(super) fn open(device: &str, mode: AccessMode) -> io::Result<Self> {
         let normalized = normalize_linux_device_path(device)?;
-        let c_path =
-            CString::new(normalized.as_os_str().as_bytes()).map_err(|_| invalid_device_path())?;
-        let access_flag = match mode {
-            AccessMode::ReadOnly => libc::O_RDONLY,
-            // Pioneer discovery sends 0x3c/0x3b, which Linux sr/sg rejects with
-            // EPERM on O_RDONLY descriptors.
-            AccessMode::Fingerprint | AccessMode::Discovery | AccessMode::ReadWrite => libc::O_RDWR,
-        };
-        let flags = access_flag | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let fd = loop {
-            // SAFETY: `c_path` is live and NUL-terminated.
-            let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
-            if raw >= 0 {
-                // SAFETY: `open(2)` returned a fresh, uniquely owned descriptor.
-                break unsafe { OwnedFd::from_raw_fd(raw) };
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR) {
-                return Err(err);
-            }
-        };
-
-        let (kind, reservation_key) = verify_optical_fd(&fd)?;
-        let reservation = reserve_if_required(mode, &reservation_key)?;
+        let (fd, verified) = open_optical_fd_for_mode(
+            &normalized,
+            mode,
+            open_raw_fd,
+            verify_optical_fd,
+            find_paired_scsi_generic,
+        )?;
+        let reservation = reserve_if_required(mode, &verified.reservation_key)?;
         Ok(Self {
             fd,
-            kind,
+            kind: verified.kind,
+            major: verified.major,
+            minor: verified.minor,
+            sys_device: verified.sys_device,
             _reservation: reservation,
         })
+    }
+
+    pub(super) fn adapter_limits(&self) -> Option<AdapterLimits> {
+        let queue_dir = match self.kind {
+            DeviceKind::Block => PathBuf::from(format!(
+                "/sys/dev/block/{}:{}/queue",
+                self.major, self.minor
+            )),
+            DeviceKind::Char => {
+                let sr = find_paired_block_device(&self.sys_device)?;
+                PathBuf::from(format!("/sys/block/{sr}/queue"))
+            }
+        };
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments and is thread-safe.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|&size| size > 0);
+        linux_adapter_limits_from_queue_dir(&queue_dir, page_size)
     }
 
     pub(super) fn execute(
@@ -150,73 +176,288 @@ impl OpticalHandle {
     }
 }
 
+fn open_raw_fd(path: &Path, access_flag: libc::c_int) -> io::Result<OwnedFd> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid_device_path())?;
+    let flags = access_flag | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    loop {
+        // SAFETY: `c_path` is live and NUL-terminated.
+        let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if raw >= 0 {
+            // SAFETY: `open(2)` returned a fresh, uniquely owned descriptor.
+            return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
+fn open_optical_fd_for_mode<Fd, FOpen, FVerify, FPaired>(
+    normalized: &Path,
+    mode: AccessMode,
+    mut open_fd: FOpen,
+    mut verify_fd: FVerify,
+    mut find_paired_sg: FPaired,
+) -> io::Result<(Fd, VerifiedOpticalFd)>
+where
+    FOpen: FnMut(&Path, libc::c_int) -> io::Result<Fd>,
+    FVerify: FnMut(&Fd) -> io::Result<VerifiedOpticalFd>,
+    FPaired: FnMut(&Path) -> Option<PathBuf>,
+{
+    match mode {
+        AccessMode::ReadOnly => {
+            let fd = open_fd(normalized, libc::O_RDONLY)?;
+            let verified = verify_fd(&fd)?;
+            Ok((fd, verified))
+        }
+        // Pioneer discovery sends 0x3c/0x3b, which Linux sr/sg rejects with
+        // EPERM on O_RDONLY descriptors. Read-only optical media returns EROFS
+        // for O_RDWR on /dev/sr*, so fall back to its paired /dev/sgM node.
+        AccessMode::Fingerprint | AccessMode::Discovery | AccessMode::ReadWrite => {
+            match open_fd(normalized, libc::O_RDWR) {
+                Ok(fd) => {
+                    let verified = verify_fd(&fd)?;
+                    Ok((fd, verified))
+                }
+                Err(erofs)
+                    if erofs.raw_os_error() == Some(libc::EROFS)
+                        && is_direct_linux_sr_node(normalized) =>
+                {
+                    let ro_fd = open_fd(normalized, libc::O_RDONLY)?;
+                    let block_info = verify_fd(&ro_fd)?;
+                    if block_info.kind != DeviceKind::Block {
+                        return Err(not_optical());
+                    }
+                    let Some(sg_path) = find_paired_sg(&block_info.sys_device) else {
+                        return Err(erofs);
+                    };
+                    let sg_fd = open_fd(&sg_path, libc::O_RDWR)?;
+                    let generic_info = verify_fd(&sg_fd)?;
+                    if generic_info.kind != DeviceKind::Char
+                        || generic_info.reservation_key != block_info.reservation_key
+                    {
+                        return Err(not_optical());
+                    }
+                    Ok((sg_fd, generic_info))
+                }
+                Err(err) => Err(err),
+            }
+        }
+        // OpticalRead tries O_RDWR first (with paired /dev/sgM fallback on EROFS)
+        // so SET CD SPEED (0xbb) succeeds under standard uaccess, falling back to
+        // O_RDONLY only on EACCES/EROFS.
+        AccessMode::OpticalRead => match open_fd(normalized, libc::O_RDWR) {
+            Ok(fd) => {
+                let verified = verify_fd(&fd)?;
+                Ok((fd, verified))
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EROFS) => {
+                let ro_fd = open_fd(normalized, libc::O_RDONLY)?;
+                let block_info = verify_fd(&ro_fd)?;
+                if is_direct_linux_sr_node(normalized) && block_info.kind == DeviceKind::Block {
+                    if let Some(sg_path) = find_paired_sg(&block_info.sys_device) {
+                        if let Ok(sg_fd) = open_fd(&sg_path, libc::O_RDWR) {
+                            if let Ok(generic_info) = verify_fd(&sg_fd) {
+                                if generic_info.kind == DeviceKind::Char
+                                    && generic_info.reservation_key == block_info.reservation_key
+                                {
+                                    return Ok((sg_fd, generic_info));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((ro_fd, block_info))
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+                let ro_fd = open_fd(normalized, libc::O_RDONLY)?;
+                let verified = verify_fd(&ro_fd)?;
+                Ok((ro_fd, verified))
+            }
+            Err(err) => Err(err),
+        },
+    }
+}
+
 /// Ejects the disc while holding the session reservation, so it fails with
 /// `WouldBlock` instead of pulling a disc out from under a running session.
 pub(super) fn eject(device: &str) -> io::Result<()> {
+    const ALLOW_REMOVAL: [u8; 6] = [0x1e, 0, 0, 0, 0, 0];
+    const START_STOP_EJECT: [u8; 6] = [0x1b, 0, 0, 0, 0x02, 0];
+
+    let resolved = resolve_eject_device_path(device)?;
+    if is_direct_linux_sr_node(&resolved) {
+        // Open /dev/sr* O_RDONLY | O_NONBLOCK so ROM drives and pressed discs
+        // do not fail with EROFS, while still taking the ReadWrite reservation.
+        let fd = open_raw_fd(&resolved, libc::O_RDONLY)?;
+        let verified = verify_optical_fd(&fd)?;
+        if verified.kind != DeviceKind::Block {
+            return Err(not_optical());
+        }
+        let _reservation = reserve_if_required(AccessMode::ReadWrite, &verified.reservation_key)?;
+        // A player may have left the tray locked. Unlocking is best effort:
+        // the eject below reports the failure that matters.
+        // SAFETY: `fd` is an owned, live optical block device descriptor.
+        let _ = unsafe { libc::ioctl(fd.as_raw_fd(), CDROM_LOCKDOOR, 0 as libc::c_ulong) };
+        // SAFETY: `fd` is an owned, live optical block device descriptor.
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), CDROMEJECT, 0 as libc::c_ulong) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EBUSY) {
+            // Drop the block fd so `eject` can unmount the disc while the
+            // session reservation stays held until eject completes.
+            drop(fd);
+            let sr_path = resolved.to_string_lossy();
+            return crate::eject_with_system_tool(&sr_path);
+        }
+        return Err(err);
+    }
+
+    // /dev/sg* path: take the ReadWrite reservation, then check whether the
+    // paired /dev/sr* is mounted before issuing raw SCSI eject commands.
+    let fd = open_raw_fd(&resolved, libc::O_RDWR)?;
+    let verified = verify_optical_fd(&fd)?;
+    if verified.kind != DeviceKind::Char {
+        return Err(not_optical());
+    }
+    let reservation = reserve_if_required(AccessMode::ReadWrite, &verified.reservation_key)?;
+    if let Some(sr_name) = find_paired_block_device(&verified.sys_device) {
+        let paired_sr = format!("/dev/{sr_name}");
+        let mounts = linux_mount_map();
+        if mounts.get(&paired_sr).is_some_and(|list| !list.is_empty()) {
+            drop(fd);
+            return crate::eject_with_system_tool(&paired_sr).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    io::Error::other(format!(
+                        "optical drive {paired_sr} is mounted; unmount it before ejecting via {}",
+                        resolved.display()
+                    ))
+                } else {
+                    err
+                }
+            });
+        }
+    }
+
+    let mut handle = OpticalHandle {
+        fd,
+        kind: verified.kind,
+        major: verified.major,
+        minor: verified.minor,
+        sys_device: verified.sys_device,
+        _reservation: reservation,
+    };
+    let _ = handle.execute(
+        AccessMode::ReadWrite,
+        &ScsiRequest {
+            cdb: &ALLOW_REMOVAL,
+            transfer: DataTransfer::Read(0),
+            timeout: Duration::from_secs(10),
+        },
+    );
+    let response = handle.execute(
+        AccessMode::ReadWrite,
+        &ScsiRequest {
+            cdb: &START_STOP_EJECT,
+            transfer: DataTransfer::Read(0),
+            timeout: Duration::from_secs(30),
+        },
+    )?;
+    if response.scsi_status == 0 && response.host_status == 0 && has_benign_driver_status(&response)
+    {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "SCSI eject failed (status={:#04x}, host={:#06x}, driver={:#06x})",
+        response.scsi_status, response.host_status, response.driver_status
+    )))
+}
+
+fn resolve_eject_device_path(device: &str) -> io::Result<PathBuf> {
     let trimmed = device.trim();
-    let mut handle = OpticalHandle::open(trimmed, AccessMode::ReadWrite)?;
-    match handle.kind {
-        DeviceKind::Block => {
-            let OpticalHandle {
-                fd, _reservation, ..
-            } = handle;
-            // A player may have left the tray locked. Unlocking is best effort:
-            // the eject below reports the failure that matters.
-            // SAFETY: `fd` is an owned, live optical block device descriptor.
-            let _ = unsafe { libc::ioctl(fd.as_raw_fd(), CDROM_LOCKDOOR, 0 as libc::c_ulong) };
-            // SAFETY: `fd` is an owned, live optical block device descriptor.
-            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), CDROMEJECT, 0 as libc::c_ulong) };
-            if rc == 0 {
-                return Ok(());
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(invalid_device_path());
+    }
+    if trimmed.starts_with("/dev/") {
+        return normalize_linux_device_path(trimmed);
+    }
+    if trimmed.starts_with('/') {
+        let mounts_text = fs::read_to_string("/proc/self/mounts")?;
+        return resolve_mount_path_to_sr_with(
+            Path::new(trimmed),
+            &mounts_text,
+            |path| fs::canonicalize(path),
+            |path| fs::canonicalize(path),
+        );
+    }
+    Err(invalid_device_path())
+}
+
+fn resolve_mount_path_to_sr_with<FPath, FDev>(
+    path: &Path,
+    mounts_contents: &str,
+    canonicalize_path: FPath,
+    canonicalize_dev: FDev,
+) -> io::Result<PathBuf>
+where
+    FPath: FnOnce(&Path) -> io::Result<PathBuf>,
+    FDev: FnMut(&Path) -> io::Result<PathBuf>,
+{
+    let canonical = canonicalize_path(path)?;
+    let mounts = parse_linux_mount_map_with(mounts_contents, canonicalize_dev);
+    let mut best: Option<(&str, usize)> = None;
+    for (dev, mount_points) in &mounts {
+        for mp in mount_points {
+            if canonical.starts_with(mp) {
+                let len = mp.as_os_str().len();
+                if best.is_none_or(|(_, best_len)| len > best_len) {
+                    best = Some((dev.as_str(), len));
+                }
             }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EBUSY) {
-                // Drop the block fd so `eject` can unmount the disc while the
-                // session reservation stays held until eject completes.
-                drop(fd);
-                return crate::eject_with_system_tool(trimmed);
-            }
-            Err(err)
         }
-        DeviceKind::Char => {
-            const ALLOW_REMOVAL: [u8; 6] = [0x1e, 0, 0, 0, 0, 0];
-            const START_STOP_EJECT: [u8; 6] = [0x1b, 0, 0, 0, 0x02, 0];
-            let _ = handle.execute(
-                AccessMode::ReadWrite,
-                &ScsiRequest {
-                    cdb: &ALLOW_REMOVAL,
-                    transfer: DataTransfer::Read(0),
-                    timeout: Duration::from_secs(10),
-                },
-            );
-            let response = handle.execute(
-                AccessMode::ReadWrite,
-                &ScsiRequest {
-                    cdb: &START_STOP_EJECT,
-                    transfer: DataTransfer::Read(0),
-                    timeout: Duration::from_secs(30),
-                },
-            )?;
-            if response.scsi_status == 0 && response.host_status == 0 && response.driver_status == 0
-            {
-                return Ok(());
-            }
-            Err(io::Error::other(format!(
-                "SCSI eject failed (status={:#04x}, host={:#06x}, driver={:#06x})",
-                response.scsi_status, response.host_status, response.driver_status
-            )))
-        }
+    }
+    let Some((dev, _)) = best else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not on an optical mount",
+        ));
+    };
+    let candidate = PathBuf::from(dev);
+    if is_direct_linux_sr_node(&candidate) {
+        Ok(candidate)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not on an optical mount",
+        ))
     }
 }
 
 pub(super) fn list_optical_drives() -> Vec<OpticalDriveInfo> {
     let mounts = linux_mount_map();
+    let media_probe: MediaProbeFn = Arc::new(probe_linux_has_media);
+    let inquiry_probe: InquiryProbeFn = Arc::new(query_inquiry);
     list_optical_drives_from(
         Path::new("/sys/block"),
         Path::new("/dev"),
         &mounts,
-        query_inquiry,
+        DRIVE_PROBE_DEADLINE,
+        &media_probe,
+        &inquiry_probe,
     )
+}
+
+fn probe_linux_has_media(device: &str) -> Option<bool> {
+    let fd = open_raw_fd(Path::new(device), libc::O_RDONLY).ok()?;
+    // SAFETY: `fd` is an owned, live optical block device descriptor.
+    let status = unsafe { libc::ioctl(fd.as_raw_fd(), CDROM_DRIVE_STATUS, CDSL_CURRENT) };
+    if status < 0 {
+        return None;
+    }
+    Some(status == CDS_DISC_OK)
 }
 
 fn build_sg_io_header(
@@ -365,7 +606,14 @@ fn is_direct_linux_optical_node(path: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn verify_optical_fd(fd: &OwnedFd) -> io::Result<(DeviceKind, Vec<u8>)> {
+fn is_direct_linux_sr_node(path: &Path) -> bool {
+    path.to_str()
+        .and_then(|text| text.strip_prefix("/dev/"))
+        .and_then(parse_sr_index)
+        .is_some()
+}
+
+fn verify_optical_fd(fd: &OwnedFd) -> io::Result<VerifiedOpticalFd> {
     let mut stat_buf = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `fd` is open and `stat_buf` is valid writable storage for `libc::stat`.
     let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat_buf.as_mut_ptr()) };
@@ -392,19 +640,85 @@ fn verify_optical_fd(fd: &OwnedFd) -> io::Result<(DeviceKind, Vec<u8>)> {
     // Canonicalizing `/sys/dev/{kind}/{major}:{minor}/device` resolves both
     // `/dev/srN` and its paired `/dev/sgM` to the same SCSI target path so
     // they share one session reservation.
-    let key = fs::canonicalize(&sys_device).map_or_else(
+    let reservation_key = fs::canonicalize(&sys_device).map_or_else(
         |_| format!("{kind_str}:{major}:{minor}").into_bytes(),
         |path| path.into_os_string().into_vec(),
     );
-    Ok((kind, key))
+    Ok(VerifiedOpticalFd {
+        kind,
+        major,
+        minor,
+        sys_device,
+        reservation_key,
+    })
+}
+
+fn find_paired_scsi_generic(sys_device: &Path) -> Option<PathBuf> {
+    if read_sysfs_trimmed(&sys_device.join("type")) != "5" {
+        return None;
+    }
+    let entries = fs::read_dir(sys_device.join("scsi_generic")).ok()?;
+    let mut candidates: Vec<(u32, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let index = parse_sg_index(&name)?;
+            Some((index, name))
+        })
+        .collect();
+    candidates.sort_by_key(|(index, _)| *index);
+    let (_, sg) = candidates.into_iter().next()?;
+    Some(PathBuf::from(format!("/dev/{sg}")))
+}
+
+fn find_paired_block_device(sys_device: &Path) -> Option<String> {
+    if read_sysfs_trimmed(&sys_device.join("type")) != "5" {
+        return None;
+    }
+    let entries = fs::read_dir(sys_device.join("block")).ok()?;
+    let mut candidates: Vec<(u32, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let index = parse_sr_index(&name)?;
+            Some((index, name))
+        })
+        .collect();
+    candidates.sort_by_key(|(index, _)| *index);
+    let (_, sr) = candidates.into_iter().next()?;
+    Some(sr)
+}
+
+fn linux_adapter_limits_from_queue_dir(
+    queue_dir: &Path,
+    page_size: Option<usize>,
+) -> Option<AdapterLimits> {
+    let raw_kb = fs::read_to_string(queue_dir.join("max_hw_sectors_kb")).ok()?;
+    let max_hw_sectors_kb = parse_max_hw_sectors_kb(&raw_kb).ok()?;
+    let max_segments = fs::read_to_string(queue_dir.join("max_segments"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0);
+    if let (Some(segments), Some(page_bytes)) = (max_segments, page_size.filter(|&n| n > 0)) {
+        AdapterLimits::for_linux_with_segments(
+            max_hw_sectors_kb,
+            segments,
+            page_bytes,
+            DEFAULT_TRANSFER_CAP_BYTES,
+        )
+        .ok()
+    } else {
+        AdapterLimits::for_linux(max_hw_sectors_kb, DEFAULT_TRANSFER_CAP_BYTES).ok()
+    }
 }
 
 fn reserve_if_required(mode: AccessMode, key: &[u8]) -> io::Result<Option<OwnedFd>> {
     match mode {
         AccessMode::ReadOnly => Ok(None),
-        AccessMode::Fingerprint | AccessMode::Discovery | AccessMode::ReadWrite => {
-            reserve_write_session(key).map(Some)
-        }
+        AccessMode::Fingerprint
+        | AccessMode::Discovery
+        | AccessMode::OpticalRead
+        | AccessMode::ReadWrite => reserve_write_session(key).map(Some),
     }
 }
 
@@ -483,44 +797,81 @@ fn parse_sr_index(name: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-fn parse_linux_mount_map(contents: &str) -> HashMap<String, PathBuf> {
-    let mut map = HashMap::new();
+fn parse_sg_index(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("sg")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn unescape_proc_mount_field(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let (b1, b2, b3) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+            if (b'0'..=b'3').contains(&b1)
+                && (b'0'..=b'7').contains(&b2)
+                && (b'0'..=b'7').contains(&b3)
+            {
+                let value = ((b1 - b'0') << 6) | ((b2 - b'0') << 3) | (b3 - b'0');
+                out.push(value);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+fn parse_linux_mount_map_with<F>(
+    contents: &str,
+    mut canonicalize: F,
+) -> HashMap<String, Vec<PathBuf>>
+where
+    F: FnMut(&Path) -> io::Result<PathBuf>,
+{
+    let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for line in contents.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(dev), Some(raw_mount)) = (parts.next(), parts.next()) else {
+        let (Some(raw_dev), Some(raw_mount)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if dev.starts_with("/dev/") {
-            let unescaped = raw_mount
-                .replace("\\040", " ")
-                .replace("\\011", "\t")
-                .replace("\\012", "\n")
-                .replace("\\134", "\\");
-            map.insert(dev.to_owned(), PathBuf::from(unescaped));
+        let dev_path = unescape_proc_mount_field(raw_dev);
+        let Some(dev_str) = dev_path.to_str() else {
+            continue;
+        };
+        if !dev_str.starts_with("/dev/") {
+            continue;
         }
+        let key = if is_direct_linux_optical_node(dev_str) {
+            dev_str.to_owned()
+        } else {
+            canonicalize(&dev_path)
+                .ok()
+                .and_then(|canon| canon.into_os_string().into_string().ok())
+                .unwrap_or_else(|| dev_str.to_owned())
+        };
+        let mount_path = unescape_proc_mount_field(raw_mount);
+        map.entry(key).or_default().push(mount_path);
     }
     map
 }
 
-fn linux_mount_map() -> HashMap<String, PathBuf> {
+fn linux_mount_map() -> HashMap<String, Vec<PathBuf>> {
     fs::read_to_string("/proc/self/mounts")
-        .map(|contents| parse_linux_mount_map(&contents))
+        .map(|contents| parse_linux_mount_map_with(&contents, |path| fs::canonicalize(path)))
         .unwrap_or_default()
 }
 
-fn query_inquiry(device: &str) -> Option<(String, String, String)> {
-    const INQUIRY_CDB: [u8; 6] = [0x12, 0, 0, 0, 96, 0];
-    let mut scsi = NativeScsiDevice::open(device, AccessMode::ReadOnly).ok()?;
-    let response = scsi
-        .execute(ScsiRequest {
-            cdb: &INQUIRY_CDB,
-            transfer: DataTransfer::Read(96),
-            timeout: Duration::from_secs(3),
-        })
-        .ok()?;
+fn parse_inquiry_response(response: &ScsiResponse) -> Option<(String, String, String)> {
     if response.scsi_status != 0
         || response.host_status != 0
-        || response.driver_status != 0
+        || !has_benign_driver_status(response)
         || response.data.len() < 36
     {
         return None;
@@ -537,15 +888,39 @@ fn query_inquiry(device: &str) -> Option<(String, String, String)> {
     Some((vendor, product, revision))
 }
 
-fn list_optical_drives_from<F>(
+fn query_inquiry(device: &str) -> Option<(String, String, String)> {
+    const INQUIRY_CDB: [u8; 6] = [0x12, 0, 0, 0, 96, 0];
+    let mut scsi = NativeScsiDevice::open(device, AccessMode::ReadOnly).ok()?;
+    let response = scsi
+        .execute(ScsiRequest {
+            cdb: &INQUIRY_CDB,
+            transfer: DataTransfer::Read(96),
+            timeout: Duration::from_secs(3),
+        })
+        .ok()?;
+    parse_inquiry_response(&response)
+}
+
+type MediaProbeFn = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+type InquiryProbeFn = Arc<dyn Fn(&str) -> Option<(String, String, String)> + Send + Sync>;
+
+struct CandidateDrive {
+    device: String,
+    vendor: String,
+    product: String,
+    revision: String,
+    volume_label: String,
+    mounted: bool,
+}
+
+fn list_optical_drives_from(
     sys_block: &Path,
     dev_dir: &Path,
-    mounts: &HashMap<String, PathBuf>,
-    mut inquiry: F,
-) -> Vec<OpticalDriveInfo>
-where
-    F: FnMut(&str) -> Option<(String, String, String)>,
-{
+    mounts: &HashMap<String, Vec<PathBuf>>,
+    deadline: Duration,
+    probe_media: &MediaProbeFn,
+    probe_inquiry: &InquiryProbeFn,
+) -> Vec<OpticalDriveInfo> {
     let Ok(entries) = fs::read_dir(sys_block) else {
         return Vec::new();
     };
@@ -559,7 +934,7 @@ where
         .collect();
     sr_entries.sort_by_key(|(index, _)| *index);
 
-    let mut drives = Vec::new();
+    let mut candidates = Vec::new();
     for (_, sr) in sr_entries {
         if !dev_dir.join(&sr).exists() {
             continue;
@@ -573,40 +948,97 @@ where
             continue;
         }
         let device = format!("/dev/{sr}");
-        let mut vendor = read_sysfs_trimmed(&sys_dev.join("vendor"));
-        let mut product = read_sysfs_trimmed(&sys_dev.join("model"));
-        let mut revision = read_sysfs_trimmed(&sys_dev.join("rev"));
-        if vendor.is_empty() && product.is_empty() {
-            if let Some((inq_vendor, inq_product, inq_rev)) = inquiry(&device) {
-                vendor = inq_vendor;
-                product = inq_product;
-                revision = inq_rev;
-            }
-        }
-        let mount = mounts.get(&device);
-        let volume_label = mount
-            .and_then(|mp| mp.file_name())
-            .and_then(|name| name.to_str())
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .map(str::to_owned)
+        let vendor = read_sysfs_trimmed(&sys_dev.join("vendor"));
+        let product = read_sysfs_trimmed(&sys_dev.join("model"));
+        let revision = read_sysfs_trimmed(&sys_dev.join("rev"));
+        let mount_list = mounts.get(&device);
+        let mounted = mount_list.is_some_and(|list| !list.is_empty());
+        let volume_label = mount_list
+            .and_then(|list| {
+                list.iter().find_map(|mp| {
+                    mp.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::trim)
+                        .filter(|label| !label.is_empty())
+                        .map(str::to_owned)
+                })
+            })
             .unwrap_or_default();
-        let has_media = mount.is_some()
-            || read_sysfs_trimmed(&block_dir.join("size"))
-                .parse::<u64>()
-                .is_ok_and(|sectors| sectors > 0);
-        drives.push(OpticalDriveInfo {
-            letter: '\0',
+        candidates.push(CandidateDrive {
             device,
             vendor,
             product,
             revision,
             volume_label,
-            has_media,
-            responsive: true,
+            mounted,
         });
     }
-    drives
+
+    probe_drives_bounded(candidates, deadline, probe_media, probe_inquiry)
+}
+
+/// Runs hardware probes for every Linux optical drive in parallel and gives each
+/// `deadline` to answer. A hung drive is reported `responsive: false` without
+/// stalling healthy drives; its thread ends with the process.
+fn probe_drives_bounded(
+    candidates: Vec<CandidateDrive>,
+    deadline: Duration,
+    probe_media: &MediaProbeFn,
+    probe_inquiry: &InquiryProbeFn,
+) -> Vec<OpticalDriveInfo> {
+    let pending: Vec<_> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let fallback = OpticalDriveInfo {
+                letter: '\0',
+                device: candidate.device.clone(),
+                vendor: candidate.vendor.clone(),
+                product: candidate.product.clone(),
+                revision: candidate.revision.clone(),
+                volume_label: candidate.volume_label.clone(),
+                has_media: false,
+                responsive: false,
+            };
+            let media_fn = Arc::clone(probe_media);
+            let inquiry_fn = Arc::clone(probe_inquiry);
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let media_present = media_fn(&candidate.device);
+                let has_media = candidate.mounted || media_present.unwrap_or(false);
+                let mut vendor = candidate.vendor;
+                let mut product = candidate.product;
+                let mut revision = candidate.revision;
+                if vendor.is_empty() && product.is_empty() {
+                    if let Some((inq_vendor, inq_product, inq_rev)) = inquiry_fn(&candidate.device)
+                    {
+                        vendor = inq_vendor;
+                        product = inq_product;
+                        revision = inq_rev;
+                    }
+                }
+                let _ = sender.send(OpticalDriveInfo {
+                    letter: '\0',
+                    device: candidate.device,
+                    vendor,
+                    product,
+                    revision,
+                    volume_label: candidate.volume_label,
+                    has_media,
+                    responsive: true,
+                });
+            });
+            (fallback, receiver)
+        })
+        .collect();
+
+    let give_up_at = Instant::now() + deadline;
+    pending
+        .into_iter()
+        .map(|(fallback, receiver)| {
+            let remaining = give_up_at.saturating_duration_since(Instant::now());
+            receiver.recv_timeout(remaining).unwrap_or(fallback)
+        })
+        .collect()
 }
 
 fn read_sysfs_trimmed(path: &Path) -> String {
@@ -989,6 +1421,268 @@ mod tests {
     }
 
     #[test]
+    fn read_write_erofs_falls_back_to_paired_sg_and_never_downgrades_on_eacces() {
+        // Regression: ReadWrite/Discovery on read-only optical media (/dev/sr0 EROFS) must
+        // open paired /dev/sg2 O_RDWR preserving the same sysfs reservation key, while EACCES
+        // must never silently downgrade to O_RDONLY.
+        let shared_key = b"/sys/devices/pci0/usb1/host0/target0:0:0/0:0:0:0".to_vec();
+        let make_verified = |kind: DeviceKind| VerifiedOpticalFd {
+            kind,
+            major: if kind == DeviceKind::Block { 11 } else { 21 },
+            minor: if kind == DeviceKind::Block { 0 } else { 2 },
+            sys_device: PathBuf::from("/sys/devices/fake/0:0:0:0"),
+            reservation_key: shared_key.clone(),
+        };
+
+        let mut attempts = Vec::new();
+        let ((opened_path, opened_flags), verified) = open_optical_fd_for_mode(
+            Path::new("/dev/sr0"),
+            AccessMode::ReadWrite,
+            |path, flags| {
+                attempts.push((path.to_path_buf(), flags));
+                if path == Path::new("/dev/sr0") && flags == libc::O_RDWR {
+                    Err(io::Error::from_raw_os_error(libc::EROFS))
+                } else {
+                    Ok((path.to_path_buf(), flags))
+                }
+            },
+            |(path, _)| {
+                Ok(make_verified(if path == Path::new("/dev/sg2") {
+                    DeviceKind::Char
+                } else {
+                    DeviceKind::Block
+                }))
+            },
+            |_| Some(PathBuf::from("/dev/sg2")),
+        )
+        .unwrap();
+        assert_eq!(opened_path, PathBuf::from("/dev/sg2"));
+        assert_eq!(opened_flags, libc::O_RDWR);
+        assert_eq!(verified.kind, DeviceKind::Char);
+        assert_eq!(verified.reservation_key, shared_key);
+        assert_eq!(
+            attempts,
+            vec![
+                (PathBuf::from("/dev/sr0"), libc::O_RDWR),
+                (PathBuf::from("/dev/sr0"), libc::O_RDONLY),
+                (PathBuf::from("/dev/sg2"), libc::O_RDWR),
+            ]
+        );
+
+        let err = open_optical_fd_for_mode(
+            Path::new("/dev/sr0"),
+            AccessMode::ReadWrite,
+            |_, _| Err(io::Error::from_raw_os_error(libc::EACCES)),
+            |()| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn optical_read_prefers_rdwr_then_paired_sg_then_readonly() {
+        // Regression: OpticalRead tries O_RDWR first (and paired /dev/sg2 on EROFS) for
+        // SET CD SPEED, falling back to O_RDONLY only on EACCES/EROFS.
+        let shared_key = b"/sys/devices/pci0/usb1/host0/target0:0:0/0:0:0:0".to_vec();
+        let make_verified = |kind: DeviceKind| VerifiedOpticalFd {
+            kind,
+            major: if kind == DeviceKind::Block { 11 } else { 21 },
+            minor: if kind == DeviceKind::Block { 0 } else { 2 },
+            sys_device: PathBuf::from("/sys/devices/fake/0:0:0:0"),
+            reservation_key: shared_key.clone(),
+        };
+
+        let ((path, flags), _) = open_optical_fd_for_mode(
+            Path::new("/dev/sr0"),
+            AccessMode::OpticalRead,
+            |p, f| Ok((p.to_path_buf(), f)),
+            |_| Ok(make_verified(DeviceKind::Block)),
+            |_| panic!("should not query paired sg when sr0 O_RDWR succeeds"),
+        )
+        .unwrap();
+        assert_eq!((path, flags), (PathBuf::from("/dev/sr0"), libc::O_RDWR));
+
+        let ((path, flags), _) = open_optical_fd_for_mode(
+            Path::new("/dev/sr0"),
+            AccessMode::OpticalRead,
+            |p, f| {
+                if p == Path::new("/dev/sr0") && f == libc::O_RDWR {
+                    Err(io::Error::from_raw_os_error(libc::EROFS))
+                } else if p == Path::new("/dev/sg2") {
+                    Err(io::Error::from_raw_os_error(libc::EACCES))
+                } else {
+                    Ok((p.to_path_buf(), f))
+                }
+            },
+            |_| Ok(make_verified(DeviceKind::Block)),
+            |_| Some(PathBuf::from("/dev/sg2")),
+        )
+        .unwrap();
+        assert_eq!((path, flags), (PathBuf::from("/dev/sr0"), libc::O_RDONLY));
+
+        let ((path, flags), _) = open_optical_fd_for_mode(
+            Path::new("/dev/sr0"),
+            AccessMode::OpticalRead,
+            |p, f| {
+                if f == libc::O_RDWR {
+                    Err(io::Error::from_raw_os_error(libc::EACCES))
+                } else {
+                    Ok((p.to_path_buf(), f))
+                }
+            },
+            |_| Ok(make_verified(DeviceKind::Block)),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!((path, flags), (PathBuf::from("/dev/sr0"), libc::O_RDONLY));
+
+        let err = open_optical_fd_for_mode(
+            Path::new("/dev/sr9"),
+            AccessMode::OpticalRead,
+            |_, _| Err(io::Error::from_raw_os_error(libc::ENOENT)),
+            |()| unreachable!(),
+            |_| None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn sysfs_paired_device_and_adapter_limits_helpers_respect_type_and_segments() {
+        let root = test_temp_dir("paired-and-limits");
+        let optical = root.join("optical");
+        fs::create_dir_all(optical.join("scsi_generic/sg3")).unwrap();
+        fs::create_dir_all(optical.join("block/sr0")).unwrap();
+        fs::write(optical.join("type"), "5\n").unwrap();
+        assert_eq!(
+            find_paired_scsi_generic(&optical),
+            Some(PathBuf::from("/dev/sg3"))
+        );
+        assert_eq!(find_paired_block_device(&optical), Some("sr0".to_owned()));
+
+        // Non-optical SCSI target (type != 5) must be ignored.
+        let disk = root.join("disk");
+        fs::create_dir_all(disk.join("scsi_generic/sg0")).unwrap();
+        fs::create_dir_all(disk.join("block/sr9")).unwrap();
+        fs::write(disk.join("type"), "0\n").unwrap();
+        assert_eq!(find_paired_scsi_generic(&disk), None);
+        assert_eq!(find_paired_block_device(&disk), None);
+
+        // Queue limits with max_segments constraining below max_hw_sectors_kb.
+        let queue = root.join("queue");
+        fs::create_dir_all(&queue).unwrap();
+        fs::write(queue.join("max_hw_sectors_kb"), "512\n").unwrap();
+        fs::write(queue.join("max_segments"), "17\n").unwrap();
+        let seg_limited = linux_adapter_limits_from_queue_dir(&queue, Some(4096)).unwrap();
+        assert_eq!(seg_limited.max_transfer_bytes, 16 * 4096);
+        assert_eq!(seg_limited.max_sectors, 32);
+
+        // Queue limits without max_segments fall back to max_hw_sectors_kb + default cap.
+        fs::remove_file(queue.join("max_segments")).unwrap();
+        fs::write(queue.join("max_hw_sectors_kb"), "32\n").unwrap();
+        let kb_limited = linux_adapter_limits_from_queue_dir(&queue, Some(4096)).unwrap();
+        assert_eq!(kb_limited.max_transfer_bytes, 32 * 1024);
+        assert_eq!(kb_limited.max_sectors, 16);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inquiry_parser_accepts_benign_driver_sense_and_rejects_error_sense() {
+        let mut payload = vec![0u8; 36];
+        payload[0] = 0x05;
+        payload[8..16].copy_from_slice(b"PIONEER ");
+        payload[16..32].copy_from_slice(b"BD-RW BDR-S13U  ");
+        payload[32..36].copy_from_slice(b"1.02");
+
+        let mut recovered = vec![0u8; 18];
+        recovered[0] = 0x70;
+        recovered[2] = 0x01; // Recovered Error
+        recovered[7] = 10;
+        let benign = ScsiResponse {
+            data: payload.clone(),
+            sense: recovered,
+            scsi_status: 0,
+            host_status: 0,
+            driver_status: 0x08,
+            transferred: 36,
+            residual: 0,
+        };
+        assert_eq!(
+            parse_inquiry_response(&benign),
+            Some((
+                "PIONEER".to_owned(),
+                "BD-RW BDR-S13U".to_owned(),
+                "1.02".to_owned()
+            ))
+        );
+
+        let mut illegal = vec![0u8; 18];
+        illegal[0] = 0x70;
+        illegal[2] = 0x05;
+        illegal[7] = 10;
+        let error_sense = ScsiResponse {
+            data: payload,
+            sense: illegal,
+            scsi_status: 0,
+            host_status: 0,
+            driver_status: 0x08,
+            transferred: 36,
+            residual: 0,
+        };
+        assert_eq!(parse_inquiry_response(&error_sense), None);
+    }
+
+    #[test]
+    fn mount_map_unescapes_octal_canonicalizes_sources_and_resolves_eject_mounts() {
+        // Regression: /proc/self/mounts may use symlinked /dev/cdrom sources, arbitrary
+        // 3-digit octal escapes (including literal \134040), and multiple mounts per device.
+        let contents = "\
+/dev/cdrom /media/user/MY\\040DISC\\0431 udf ro 0 0\n\
+/dev/disk/by-id/usb-BD /mnt/second\\134040copy udf ro 0 0\n\
+/dev/sda1 / ext4 rw 0 0\n";
+        let canonicalize_dev = |p: &Path| match p.to_str() {
+            Some("/dev/cdrom" | "/dev/disk/by-id/usb-BD") => Ok(PathBuf::from("/dev/sr0")),
+            _ => Ok(p.to_path_buf()),
+        };
+
+        let mounts = parse_linux_mount_map_with(contents, canonicalize_dev);
+        assert_eq!(
+            mounts.get("/dev/sr0").unwrap(),
+            &vec![
+                PathBuf::from("/media/user/MY DISC#1"),
+                PathBuf::from("/mnt/second\\040copy"),
+            ]
+        );
+
+        // Nested path under the optical mount resolves to /dev/sr0 for eject.
+        assert_eq!(
+            resolve_mount_path_to_sr_with(
+                Path::new("/media/user/MY DISC#1/BDMV"),
+                contents,
+                |p| Ok(p.to_path_buf()),
+                canonicalize_dev,
+            )
+            .unwrap(),
+            PathBuf::from("/dev/sr0")
+        );
+
+        // Path on the non-optical root filesystem is rejected with InvalidInput.
+        assert_eq!(
+            resolve_mount_path_to_sr_with(
+                Path::new("/tmp/not-optical"),
+                contents,
+                |p| Ok(p.to_path_buf()),
+                canonicalize_dev,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
     fn discovery_and_read_write_share_a_reservation_without_blocking_read_only() {
         let _serial = RESERVATION_TEST_LOCK
             .lock()
@@ -1011,6 +1705,12 @@ mod tests {
                 .kind(),
             io::ErrorKind::WouldBlock
         );
+        assert_eq!(
+            reserve_if_required(AccessMode::OpticalRead, &key)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(reserve_if_required(AccessMode::ReadOnly, &key)
             .unwrap()
             .is_none());
@@ -1022,6 +1722,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             reserve_if_required(AccessMode::Discovery, &key)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            reserve_if_required(AccessMode::OpticalRead, &key)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
@@ -1047,7 +1753,7 @@ mod tests {
                 process::exit(BUSY);
             }
             let _held = reserve_write_session(&key_bytes).unwrap();
-            // Exit without dropping the Rust guard to test kernel socket cleanup.
+            // Exit without dropping the Rust guard to test kernel cleanup.
             process::exit(ACQUIRED);
         }
 
@@ -1078,7 +1784,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_linux_optical_drives_in_numeric_order_with_sysfs_and_mount_metadata() {
+    fn lists_linux_optical_drives_using_drive_status_and_ignores_stale_sysfs_size() {
+        // Regression: empty optical trays often report non-zero /sys/block/sr*/size on Linux;
+        // disc presence must come from CDROM_DRIVE_STATUS / mount state, never sysfs size.
         let root = test_temp_dir("sysfs-list");
         let sys_block = root.join("sys_block");
         let dev_dir = root.join("dev");
@@ -1110,27 +1818,38 @@ mod tests {
             "sr10",
             true,
             "5",
-            "4096",
+            "2097151",
             "PIONEER ",
             "BD-RW BDR-X13U ",
             "1.01",
         );
-        make_block("sr2", true, "5", "0", "", "", "");
+        // sr2 has a stale non-zero sysfs size (2097151) despite an empty tray!
+        make_block("sr2", true, "5", "2097151", "", "", "");
         make_block("sr0", true, "5", "0", "HL-DT-ST", "BD-RE WH16NS60", "1.02");
         // Non-optical type (disk = 0) and missing /dev/sr3 must be filtered out.
         make_block("sr1", true, "0", "4096", "FAKE", "DISK", "1.0");
         make_block("sr3", false, "5", "4096", "HIDDEN", "CONTAINER", "1.0");
         make_block("sda", true, "0", "100000", "ATA", "SSD", "1.0");
 
-        let mounts = parse_linux_mount_map(
+        let mounts = parse_linux_mount_map_with(
             "/dev/sr0 /media/user/MY\\040DISC udf ro 0 0\n\
              /dev/sda1 / ext4 rw 0 0\n",
+            |p| Ok(p.to_path_buf()),
         );
 
-        let drives = list_optical_drives_from(&sys_block, &dev_dir, &mounts, |dev| {
+        let media_probe: MediaProbeFn = Arc::new(|dev| Some(dev == "/dev/sr10"));
+        let inquiry_probe: InquiryProbeFn = Arc::new(|dev| {
             assert_eq!(dev, "/dev/sr2");
             Some(("ASUS".to_owned(), "BW-16D1HT".to_owned(), "3.10".to_owned()))
         });
+        let drives = list_optical_drives_from(
+            &sys_block,
+            &dev_dir,
+            &mounts,
+            Duration::from_secs(2),
+            &media_probe,
+            &inquiry_probe,
+        );
 
         assert_eq!(
             drives,
@@ -1167,6 +1886,54 @@ mod tests {
                 },
             ]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_hung_linux_drive_is_reported_unresponsive_without_delaying_the_others() {
+        // Regression: a wedged drive blocking CDROM_DRIVE_STATUS or INQUIRY must time out
+        // cleanly as responsive=false without hanging enumeration of healthy drives.
+        let root = test_temp_dir("hung-probe");
+        let sys_block = root.join("sys_block");
+        let dev_dir = root.join("dev");
+        fs::create_dir_all(&sys_block).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        for (sr, model) in [("sr0", "HUNG"), ("sr1", "HEALTHY")] {
+            let ddir = sys_block.join(sr).join("device");
+            fs::create_dir_all(&ddir).unwrap();
+            fs::write(ddir.join("type"), "5\n").unwrap();
+            fs::write(ddir.join("vendor"), "TEST\n").unwrap();
+            fs::write(ddir.join("model"), format!("{model}\n")).unwrap();
+            fs::write(ddir.join("rev"), "1.0\n").unwrap();
+            fs::write(dev_dir.join(sr), b"").unwrap();
+        }
+
+        let media_probe: MediaProbeFn = Arc::new(|dev| {
+            if dev == "/dev/sr0" {
+                thread::sleep(Duration::from_secs(30));
+            }
+            Some(true)
+        });
+        let inquiry_probe: InquiryProbeFn = Arc::new(|_| None);
+        let started = Instant::now();
+        let drives = list_optical_drives_from(
+            &sys_block,
+            &dev_dir,
+            &HashMap::new(),
+            Duration::from_millis(250),
+            &media_probe,
+            &inquiry_probe,
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(drives.len(), 2);
+        assert_eq!(drives[0].device, "/dev/sr0");
+        assert!(!drives[0].responsive);
+        assert!(!drives[0].has_media);
+        assert_eq!(drives[1].device, "/dev/sr1");
+        assert!(drives[1].responsive);
+        assert!(drives[1].has_media);
 
         let _ = fs::remove_dir_all(&root);
     }

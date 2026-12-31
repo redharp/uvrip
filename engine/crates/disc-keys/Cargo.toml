@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 uvrip-crypto = { path = "../crypto" }
 uvrip-diag = { path = "../diag" }
+uvrip-transport = { path = "../transport" }

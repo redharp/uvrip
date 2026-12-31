@@ -1,5 +1,5 @@
-//! Synchronous native SCSI pass-through for an optical drive on Windows (SPTI)
-//! and Linux (`SG_IO`).
+//! Synchronous native SCSI pass-through for an optical drive on Windows (SPTI),
+//! Linux (`SG_IO`) and macOS (`IOKit` MMC).
 
 #![deny(unsafe_code)]
 
@@ -10,13 +10,25 @@ use uvrip_drive_init::scsi::{ScsiRequest, ScsiResponse, ScsiTransport};
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux;
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_task;
+#[cfg(target_os = "macos")]
+pub use macos::{
+    open_optical_disk, optical_disk, optical_registry_id, optical_services, start_empty_drive,
+};
+pub mod optical_read;
 #[cfg(any(windows, test))]
 mod packet;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod request;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
+
+pub use optical_read::ScsiOpticalTransport;
 
 /// Name of the native SCSI pass-through transport compiled for this target.
 #[cfg(windows)]
@@ -24,8 +36,11 @@ pub const TRANSPORT_NAME: &str = "windows_spti";
 /// Name of the native SCSI pass-through transport compiled for this target.
 #[cfg(target_os = "linux")]
 pub const TRANSPORT_NAME: &str = "linux_sgio";
+/// Name of the native optical transport compiled for this target.
+#[cfg(target_os = "macos")]
+pub const TRANSPORT_NAME: &str = "macos_mmc";
 /// Name of the native SCSI pass-through transport compiled for this target.
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub const TRANSPORT_NAME: &str = "unsupported";
 
 /// Controls the commands allowed on an optical device session.
@@ -42,6 +57,10 @@ pub enum AccessMode {
     /// Reserves a drive but permits only standard discovery and the two
     /// direct Pioneer fingerprint reads. No mapping or data-out commands.
     Fingerprint,
+    /// Reserves the optical drive for an optical read session and permits only
+    /// standard discovery commands, `READ(10)`, `READ(12)`, `SET CD SPEED`, and
+    /// `SEEK(10)`. Opens the device read-only on platforms that allow it.
+    OpticalRead,
     /// Reserves the optical device for one read-write session at a time.
     ReadWrite,
 }
@@ -65,6 +84,7 @@ pub struct OpticalDriveInfo {
 /// On Windows (`A:`..`Z:`), collects non-destructive `GetVolumeInformationW`
 /// media labels and read-only INQUIRY. On Linux (`/sys/block/sr*`), reads
 /// sysfs attributes and mount state with a read-only INQUIRY fallback.
+/// On macOS, takes a nonexclusive registry snapshot without opening the drives.
 #[must_use]
 pub fn list_optical_drives() -> Vec<OpticalDriveInfo> {
     #[cfg(windows)]
@@ -75,7 +95,14 @@ pub fn list_optical_drives() -> Vec<OpticalDriveInfo> {
     {
         linux::list_optical_drives()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        optical_services()
+            .into_iter()
+            .map(|(_, drive)| drive)
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
     }
@@ -116,7 +143,11 @@ pub fn eject_media(device: &str) -> io::Result<()> {
     {
         linux::eject(device)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::eject(device)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         eject_with_system_tool(device.trim())
     }
@@ -199,20 +230,86 @@ pub fn parse_storage_device_descriptor(buf: &[u8]) -> Option<(String, String, St
     Some((vendor, product, revision))
 }
 
+/// Parses `(MaximumTransferLength, MaximumPhysicalPages)` from a Windows
+/// `STORAGE_ADAPTER_DESCRIPTOR` buffer returned by `IOCTL_STORAGE_QUERY_PROPERTY`.
+#[must_use]
+pub fn parse_storage_adapter_descriptor(buf: &[u8]) -> Option<(usize, usize)> {
+    if buf.len() < 16 {
+        return None;
+    }
+    let max_transfer_bytes = u32::from_le_bytes(buf[8..12].try_into().ok()?) as usize;
+    let max_physical_pages = u32::from_le_bytes(buf[12..16].try_into().ok()?) as usize;
+    if max_transfer_bytes == 0 || max_physical_pages == 0 {
+        return None;
+    }
+    Some((max_transfer_bytes, max_physical_pages))
+}
+
 /// A single, continuously held optical handle for the lifetime of the session.
 pub struct NativeScsiDevice {
     #[cfg(windows)]
     device: windows::OpticalHandle,
     #[cfg(target_os = "linux")]
     device: linux::OpticalHandle,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    device: macos::OpticalHandle,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     mode: AccessMode,
 }
 
 impl NativeScsiDevice {
+    /// Returns the stable `ioreg:<16-hex>` selector for this drive session on
+    /// macOS, or `None` on Windows and Linux.
+    #[must_use]
+    pub fn registry_selector(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            self.device.registry_selector()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// Queries OS host-adapter transfer limits for this optical handle so SCSI
+    /// reads stay within the controller's hardware byte and scatter-gather caps.
+    #[must_use]
+    pub fn adapter_limits(&self) -> Option<uvrip_transport::limits::AdapterLimits> {
+        #[cfg(windows)]
+        {
+            self.device.adapter_limits()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.device.adapter_limits()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.device.adapter_limits()
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    }
+
+    /// Retain the exclusive Mac connection while permanently dropping setup
+    /// permissions. Closing it would return the disc to the kernel and race
+    /// republication of the BSD disk before the sector reader can open it.
+    #[cfg(target_os = "macos")]
+    pub fn into_optical_reader(mut self) -> io::Result<Self> {
+        if !matches!(self.mode, AccessMode::ReadWrite | AccessMode::OpticalRead) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.mode = AccessMode::OpticalRead;
+        Ok(self)
+    }
+
     /// Opens an optical drive by Windows drive letter (such as `D:`) or Linux
     /// optical device path (such as `/dev/sr0`, `/dev/sg0`, or a `/dev/`
-    /// symlink resolving to one).
+    /// symlink resolving to one). On macOS, pass an optical disk, mount or
+    /// registry selector from the drive list. Exclusive modes can unmount the disc.
     ///
     /// Opening in discovery or read-write mode returns
     /// [`io::ErrorKind::WouldBlock`] if another `UVRIP` session holds the
@@ -228,7 +325,12 @@ impl NativeScsiDevice {
             let device = linux::OpticalHandle::open(device, mode)?;
             Ok(Self { device, mode })
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            let device = macos::OpticalHandle::open(device, mode)?;
+            Ok(Self { device, mode })
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = (device, mode);
             Err(unsupported())
@@ -250,7 +352,11 @@ impl ScsiTransport for NativeScsiDevice {
         {
             self.device.execute(self.mode, &request)
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            self.device.execute(&request, self.mode)
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = request;
             Err(unsupported())
@@ -258,11 +364,11 @@ impl ScsiTransport for NativeScsiDevice {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "native optical SCSI pass-through is available only on Windows and Linux",
+        "native optical SCSI pass-through is available only on Windows, Linux and macOS",
     )
 }
 
@@ -347,7 +453,23 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[test]
+    fn parses_windows_storage_adapter_descriptor_limits() {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&32u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&32u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&(128 * 1024u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&33u32.to_le_bytes());
+        assert_eq!(
+            parse_storage_adapter_descriptor(&buf),
+            Some((128 * 1024, 33))
+        );
+        assert_eq!(parse_storage_adapter_descriptor(&buf[..15]), None);
+        buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_storage_adapter_descriptor(&buf), None);
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     #[test]
     fn native_open_reports_an_unsupported_platform() {
         assert!(matches!(

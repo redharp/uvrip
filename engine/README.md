@@ -5,154 +5,106 @@
 <h1 align="center">UVRIP engine</h1>
 
 <p align="center">
-  <strong>One executable for your terminal, scripts, and apps.</strong><br>
-  Read a Blu-ray drive, a BDMV folder, or a UDF image. Save one title per MKV.
+  <strong>One Rust executable. Blu-ray in, Matroska out, no re-encode.</strong><br>
+  The same <code>uvrip</code> binary serves your terminal, your shell scripts and your app.
 </p>
 
 <p align="center">
-  <a href="#build-and-try-a-local-source">Build</a> &nbsp;·&nbsp;
-  <a href="#embedding-the-cli">Protocol</a> &nbsp;·&nbsp;
-  <a href="#reuse-a-scan">Scan reuse</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
+  <a href="#commands">Commands</a> &nbsp;·&nbsp;
+  <a href="#build-and-run">Build</a> &nbsp;·&nbsp;
   <a href="#optical-drives">Drives</a> &nbsp;·&nbsp;
-  <a href="#diagnose-a-failed-scan-or-rip">Logs</a>
+  <a href="#ndjson-protocol">Protocol</a> &nbsp;·&nbsp;
+  <a href="#local-keys">Keys</a> &nbsp;·&nbsp;
+  <a href="#diagnostics">Diagnostics</a> &nbsp;·&nbsp;
+  <a href="#crate-map">Crates</a>
 </p>
 
-## Build and try a local source
+## How it works
 
-From `engine/`, use [Rust 1.88 or newer](https://rustup.rs/) to build the same executable that a host app launches. The first scan uses generated titles and needs no drive.
+Every command is one short-lived process. Every rip is one title, one file.
+
+```text
+ SOURCE  drive (E:, /dev/sr0, /dev/disk4, ioreg:…) · ./disc folder · movie.iso · mock://
+   │
+ READ    mounted filesystem, or UDF over direct SCSI (SPTI · SG_IO · IOKit)
+   │       └─ drive prep (LG, Pioneer) · ECC bisection · speed steps · reconnect check
+ UNLOCK  AACS from your local KEYDB.cfg or HK cache          unprotected discs skip this
+   │
+ SELECT  MPLS playlist → clips → PIDs                 by scan index, or a reused playlist
+   │
+ MUX     M2TS demux → Matroska → .partial → source re-check → atomic commit
+   │
+ REPORT  terminal report · NDJSON v1 frames + exit code       verify-mkv checks the file
+```
+
+No network calls, no bundled keys, no external muxer. Nothing leaves your machine.
+
+## Commands
+
+| Command | Answers | stdout when piped (or with `--json`) | Touches the drive |
+| --- | --- | --- | --- |
+| `drives` | Which optical drives exist, and their paths? | One JSON document | Identity probe per drive |
+| `scan` | Which titles, tracks and selection IDs? | NDJSON frames | Reads the source |
+| `rip` | Save one title as one MKV | NDJSON frames | Reads, prepares protected discs |
+| `verify-mkv` | Is this Matroska file structurally sound? | JSON report with `--json` only | No |
+| `compatibility` | Can UVRIP open this source? | One JSON document | Opens the source |
+| `check-drive-init` | Is this firmware recognized, with a runtime? | NDJSON traces + result with `--json` | Discovery only, no upload |
+| `init-drive` | Load the runtime, `--prepare-read` sets up the disc | NDJSON traces + result with `--json` | Uploads a checked runtime |
+| `capture-drive` | Make a local report for an unknown drive | JSON document, or a new file with `--output` | Read-only identity queries |
+| `check-keys` | Do my local keys decrypt a sample of this clip? | NDJSON with `--json` only | Reads one sample |
+| `decrypt-clip` | Export a whole M2TS clip, every track | NDJSON with `--json` only | Reads one clip |
+| `eject` | Open the tray | JSON with `--json` only | Ejects |
+
+`uvrip help <command>` prints every option. In a terminal, output is a readable report. `NO_COLOR=1` or `TERM=dumb` turns off color.
+
+## Build and run
+
+From `engine/`, with [Rust 1.88+](https://rustup.rs/):
 
 ```sh
 cargo build --release --locked
-./target/release/uvrip scan --device mock:// --mock-titles 2
+./target/release/uvrip scan --device mock:// --mock-titles 2    # no disc needed
 ```
 
-On Windows the binary is `target\release\uvrip.exe`. The examples below use `uvrip` on your `PATH`. To install it from this directory, run `cargo install --locked --path crates/cli`.
-
-For a folder named `disc` containing `BDMV/`, scan first and choose an index. This example saves title `0`, then checks the file.
+The binary is `target/release/uvrip` (`uvrip.exe` on Windows). `cargo install --locked --path crates/cli` puts it on your `PATH`, which the examples below assume.
 
 ```sh
-uvrip scan --device ./disc
-uvrip rip --device ./disc --title 0 --output ./rips
+uvrip scan --device ./disc                              # a folder containing BDMV/
+uvrip rip  --device ./disc --title 0 --output ./rips    # writes ./rips/title_00.mkv
 uvrip verify-mkv ./rips/title_00.mkv
 ```
 
-Swap `./disc` for `./movie.iso`, a Windows drive letter like `E:`, or a Linux device like `/dev/sr0`. See the [track recipes](../README.md#choose-your-tracks) to filter languages or select individual streams. Run `uvrip help rip` for all options.
+Swap `./disc` for `./movie.iso`, `E:` on Windows, `/dev/sr0` on Linux or `/dev/disk4` on macOS. The root guide shows [track selection](../README.md#choose-your-tracks) and [scripting](../README.md#use-it-in-a-script).
 
 ### Simulated sources
 
-Use `mock://` to try `scan`, `rip`, or `compatibility`. A mock rip writes a text placeholder with an `.mkv` extension. Use a scratch directory. To test real media parsing, muxing, and verification together on generated data, run the [end-to-end test](#development).
+`mock://` (or `--mock-titles <n>`) fakes `scan`, `rip` and `compatibility`. A mock rip writes a text placeholder named `.mkv`, so point it at a scratch directory. For real parsing, muxing and verification on generated discs, run the [end-to-end test](#crate-map).
 
 > [!IMPORTANT]
-> `UVRIP_ENGINE_MOCK=1` also simulates the drive list and treats every scan, rip, and compatibility check as a mock. **Drive commands still access hardware**, including `check-drive-init`, `init-drive`, `capture-drive`, and `eject`.
+> `UVRIP_ENGINE_MOCK=1` also fakes `drives` and turns every scan, rip and compatibility check into a mock. **Drive commands still touch hardware:** `check-drive-init`, `init-drive`, `capture-drive` and `eject`.
 
-## Embedding the CLI
+### Universal macOS archive
 
-Start one process per command. Request `--json` explicitly, read stdout and stderr separately, and wait for the process to exit. A terminal shows readable reports by default. Set `NO_COLOR=1` to disable color.
-
-| Command | What to read on stdout |
-| --- | --- |
-| `drives`, `compatibility` | One JSON document when piped or with `--json` |
-| `scan`, `rip` | One JSON object per line when piped or with `--json` |
-| `verify-mkv` | Pass `--json` for a report with `passed`, `tracks`, and `issues`, even in a pipe |
-| `check-drive-init`, `init-drive` | With `--json`, command traces followed by a result or error |
-| `capture-drive` | A JSON document by default, or a new file with `--output` |
-
-### Read a scan result
+With the Xcode Command Line Tools installed, run from the repository root:
 
 ```sh
-uvrip scan --device ./disc --json |
-  jq 'select(.type == "result") | .titles[] | {index, playlist, duration_seconds, chapters}'
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+make macos      # → engine/target/uvrip-macos-universal.tar.gz (arm64 + x86_64)
 ```
 
-For example, the generated two-clip test disc gives this title.
-
-```json
-{
-  "index": 0,
-  "playlist": "00100.mpls",
-  "duration_seconds": 4,
-  "chapters": 2
-}
-```
-
-The scan result can also include `tracks["0"]` for title 0. Each audio or subtitle entry has a PID you can pass to `--audio-pids` or `--subtitle-pids`. Use the index from the result even if your app sorts titles by duration.
-
-### Reuse a scan
-
-**Open just the chosen playlist.** If the scan result has `supports_playlist: true`, keep these three values together for the selected title. In the example above, they come from the same scan of `./disc`.
-
-| Rip option | Value for title 0 |
-| --- | --- |
-| `--title` | `0`, the scan index used in the output filename |
-| `--playlist` | `00100.mpls`, the selected title’s playlist name |
-| `--expected-selection` | The complete string in `selection_ids["0"]` |
-
-UVRIP opens the named playlist, checks that the selection still matches, and recalculates storage needs. The playlist name must be five digits followed by `.mpls`, with no path. If you get `stale_selection`, discard the cached choice and scan again. Keep each drive’s scan separate.
-
-Older engines and simulated scans can omit playlist support. In that case, omit `--playlist` and keep `--expected-selection` when available. UVRIP finds the title by index. See the [working Bash example](../README.md#use-it-in-a-script).
-
-### Handle progress, completion, and cancellation
-
-Each protocol v1 frame fits on one line of up to 1 MiB before the newline. A scan result can exceed 64 KiB. Configure your line reader accordingly.
-
-| Frame `type` | Host behavior |
-| --- | --- |
-| `progress` | Show `phase` and `fraction` from 0 to 1. Use `bytes_done`, `total_bytes`, `bytes_per_sec`, and `eta_seconds` when present. |
-| `log` | With `--log-frames`, expect diagnostics anywhere before the final frame. Read `event`, `level`, `message`, `fields`, and `t_ms`. |
-| `result` | Read `titles` after a scan or the final `path` after a rip. Confirm a zero exit status before using the result. |
-| `error` | Branch on `code`, display `message`, and use `detail` when present. Argument errors may only print to stderr. |
-
-A successful rip of the example above ends with this frame on Linux.
-
-```json
-{"v":1,"type":"result","path":"./rips/title_00.mkv"}
-```
-
-To cancel a job, pass `--cancel-on-stdin-eof`, keep the child’s stdin pipe open while it runs, then close the pipe. Wait for exit `130`. An already closed stdin requests immediate cancellation. Both this option and `--log-frames` select JSON lines for `scan` and `rip`.
-
-<details>
-<summary><strong>Exit codes and error details</strong></summary>
-
-| Exit | Meaning |
-| ---: | --- |
-| 0 | Success |
-| 2 | Invalid arguments |
-| 10 / 11 / 12 | Drive busy / no disc / access denied |
-| 20 | Read, selection, local key, or drive setup failure. Inspect `code` for the specific cause. |
-| 40 | Insufficient space |
-| 50 | Ambiguous playlist |
-| 60 | Mux, verification, or protocol failure |
-| 130 | Cancelled |
-
-An optional `detail` can include the last phase, fraction, byte counts, elapsed time, warning and error counts, likely cause, log path, and up to 16 recent events. The engine prioritizes warnings and errors. Cancellation omits this report.
-
-</details>
-
-## Output and scratch space
-
-UVRIP writes `title_00.mkv.partial`, checks the source again, and saves the finished file without overwriting an existing one. It first tries an exclusive rename, then a hard link, then a copy into a newly created file. During a copy the final filename can appear before the job finishes.
-
-| Destination | Space to plan for, plus headroom |
-| --- | --- |
-| Rename or hard link available | About one title |
-| Separate final copy required | About two titles’ worth while both files exist |
-| Separate Dolby Vision enhancement clips | Extra scratch space for those clips during muxing |
-
-Scratch defaults to the output directory. Set `UVRIP_SCRATCH_DIR` to use another volume. The [storage checks](crates/cli/src/local_backend/storage.rs) account for whether both paths share a volume.
-
-**Verification is a separate step.** `uvrip verify-mkv` checks Matroska structure. Play the tracks you care about to confirm they decode correctly.
+The local archive has no Developer ID signature or notarization.
 
 ## Optical drives
 
-Use `uvrip drives` to find a device. These commands answer different questions.
+```sh
+uvrip drives                         # find the device path
+uvrip compatibility --device E:      # can UVRIP open it?
+uvrip check-drive-init --device E:   # is the firmware recognized? (idle drive)
+uvrip scan --device E:               # what is on the disc?
+```
 
-| Question | Command |
-| --- | --- |
-| Can UVRIP open this source? | `uvrip compatibility --device E:` |
-| Does UVRIP recognize the firmware and have a runtime for it? | `uvrip check-drive-init --device E:` |
-| Which titles are on the disc? | `uvrip scan --device E:` |
-
-A **profile** describes how UVRIP recognizes and communicates with a firmware build. A **runtime** is a program it can load into drive memory. A firmware check skips runtime upload. It cannot guarantee that a disc is readable.
+A **profile** tells UVRIP how to recognize and talk to one firmware build. A **runtime** is a program it loads into drive memory. A firmware check never uploads anything, and it cannot promise a disc is readable.
 
 | Family | Firmware matches | [Bundled runtimes](crates/drive-init/PAYLOADS.md) |
 | --- | ---: | ---: |
@@ -160,106 +112,273 @@ A **profile** describes how UVRIP recognizes and communicates with a firmware bu
 | [LG stock](crates/drive-init/LG-PROFILES.md) | 34 | 0 |
 | [Pioneer](crates/drive-init/PIONEER-CATALOG.md) | 91 | 89 |
 
-Some Pioneer firmware identities share a profile. For recognized LG stock builds, UVRIP can use a compatible runtime already in memory.
+Some Pioneer firmware identities share a profile. On recognized LG stock builds, UVRIP can use a compatible runtime that is already running.
 
-### Preparing a drive
+### Platforms
 
-For protected media on a recognized optical path, `rip` attempts drive preparation automatically. If no matching runtime or direct drive access is available, it can continue without setup. A busy drive, invalid path, or failed setup can stop the job.
+| | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| Device paths | `E:`, `\\.\E:` | `/dev/srN`, `/dev/sgN`, or the mount path | `/dev/diskN`, `ioreg:<16 hex>`, or `/Volumes/…` |
+| SCSI pass-through | SPTI | `SG_IO` | IOKit (shared MMC, exclusive SCSITask) |
+| Mounted disc, default read | Filesystem | Filesystem | Filesystem when unprotected |
+| Direct reads start automatically | Never, pass `--read-profile` | Unmounted `/dev/srN`, any `/dev/sgN` | Unmounted disc, or mounted protected disc |
+| Protected `rip` prepares the drive | Yes | Yes | Yes, through a direct read session |
+| Unbuffered file reads | `FILE_FLAG_NO_BUFFERING` | `O_DIRECT`, buffered fallback | `F_NOCACHE` |
+| Quirks handled | `drives` probes time out after 4 s | `EROFS` on `/dev/srN` retries via the paired `/dev/sgN`; `CDROM_DRIVE_STATUS` spots empty trays; 4 s probe timeout | Exclusive access can unmount the disc, never forced |
+
+Direct access needs read/write permission (SPTI, `SG_IO`) or exclusive IOKit access. UVRIP reserves the drive for the whole session, paired Linux nodes included, so two UVRIP processes never share one drive.
+
+### Mounted or direct reads
+
+Mounted discs read through the filesystem, uncached. **Direct reads** talk SCSI to the drive and add sector-level recovery and position reporting.
+
+```sh
+uvrip rip --device /dev/sr0 --title 0 --output ./rips --read-profile standard
+```
+
+| Option | Values |
+| --- | --- |
+| `--read-profile` | `standard` (`read12`, 32 sectors), `compact` (`read10`, 16 sectors), or a JSON file such as `{"command":"read12","chunk_sectors":32}` |
+| `--read-command` + `--read-chunk-sectors` | `read10` or `read12`, with 1 to 256 sectors per command. Use instead of a profile. |
+| `UVRIP_READ_PROFILE` | Same values as `--read-profile`. Command-line flags win. |
+
+A profile also sets the chunk size for UDF images. Linux and macOS go direct on their own in the cases listed under [Platforms](#platforms); unprotected mounted discs stay on the filesystem unless you ask.
+
+### macOS
+
+Build with `make build` from the repository root (Rust plus the Xcode Command Line Tools), then:
+
+```sh
+cd engine/target/release
+./uvrip drives                                           # IOKit listing with ioreg: IDs
+./uvrip scan --device "/Volumes/My Disc"                 # mounted, stays mounted
+./uvrip rip  --device /dev/disk4 --title 0 --output ./rips
+```
+
+- **Every command accepts `ioreg:<16 hex>`.** It names one physical drive, survives disc swaps (disk numbers do not) and tells identical drives apart. An empty drive lists by this ID; once a disc mounts, drive and volume share one row.
+- **Protected or unmounted discs rip in a direct session**: drive preparation, sector recovery and reconnects pinned to the same `ioreg:` drive. Unprotected mounted discs stay mounted and read through the filesystem.
+- **Exclusive access can unmount the disc.** Direct reads, `check-drive-init`, `init-drive` and `capture-drive --pioneer-fingerprint` need it, so quit other apps using the disc first. If the volume stays unmounted, keep using `/dev/diskN` or `ioreg:`, or remount it in Disk Utility.
+- Unmounted `scan`, `compatibility` and `check-keys` fall back to direct UDF reads when macOS refuses the raw device.
+
+Native Mac drive support is experimental.
+
+### Drive preparation
+
+A protected `rip` on a recognized drive prepares it automatically. With no matching runtime or no direct access, the rip carries on without setup. A busy drive, a bad path or a failed setup stops the job.
 
 <details>
-<summary><strong>Interpret a firmware check or prepare a drive manually</strong></summary>
+<summary><strong>Check firmware or prepare a drive by hand</strong></summary>
 
-Run `uvrip check-drive-init --device /dev/sr0 --json`. Read the final frame after the command traces.
+```sh
+uvrip check-drive-init --device /dev/sr0 --json      # read the final frame after the traces
+uvrip init-drive --device /dev/sr0 --prepare-read --json
+```
 
-| Outcome or error | What to do |
+| `check-drive-init` says | Meaning |
 | --- | --- |
-| `compatible` | A runtime is available. Scan the disc to check its contents. |
-| `unsupported_drive_firmware` | No bundled runtime matches this build. This includes recognized stock LG builds. |
-| `drive_identity_rejected` | The drive’s replies did not establish an exact match. [Capture a report](#report-an-unknown-drive). |
-| `drive_busy` or `device_access_denied` | Close other drive sessions or check OS permissions. |
+| `compatible` | A runtime is available. Scan the disc next. |
+| `unsupported_drive_firmware` | No bundled runtime for this build, including recognized LG stock builds. |
+| `drive_identity_rejected` | The drive's replies did not prove an exact match. [Capture a report](#report-an-unknown-drive). |
+| `drive_busy`, `device_access_denied` | Close other sessions or fix OS permissions. |
 
-Manual initialization uses `uvrip init-drive --device /dev/sr0 --json`. The outcome `activated` indicates a completed load and status check. `already_active` means the drive reported a running program. Pioneer verifies the match during disc setup. Add `--prepare-read` with a disc loaded to run setup. Repeat disc setup after changing discs. If Pioneer reports a different runtime, power cycle the drive.
+`init-drive` reports `activated` after a completed load and status check, or `already_active` if a program was already running. `--prepare-read` runs disc setup; repeat it after a disc change. Pioneer confirms the match during disc setup. If it reports a different runtime, power cycle the drive.
 
-Discovery needs read/write access through Windows SPTI or Linux `SG_IO`. UVRIP reserves the drive for the session, including paired Linux device nodes. Pioneer discovery may temporarily map a firmware sample. UVRIP checks each runtime’s length and hash before upload. After cancellation, check the reported stage. Never retry an upload with an uncertain outcome or resume it in another session.
+**Safety rules.** Pioneer discovery may briefly map a firmware sample. Every runtime's length and SHA-256 are checked before upload. After a cancellation, read the reported stage. Never retry an upload whose outcome is uncertain, and never resume one in another session.
 
 </details>
 
+### Recovery model
+
+| Layer | What happens |
+| --- | --- |
+| Cache bypass | Unbuffered, aligned reads so retries hit the disc, not the OS cache. |
+| Block retry | A failed block is retried before sectors are isolated by ECC-aligned bisection (32 sectors on BD). |
+| Speed steps | Recovery can drop to 2x and 1x, then requests full speed again when the session ends. Drives may refuse. |
+| Disconnect | Direct reads wait up to two minutes for a drive with the same model, revision and disc capacity. A saved playlist is re-checked, and setup repeats only if this rip did it. |
+| Mounted reads | A clip read over five seconds logs `slow_read`. Selected device errors get up to eight more attempts over about 20 s. A vanished drive is polled every two seconds for two minutes. |
+| Data errors | A rejected unit is reread four or twelve more times; the longer pass reads elsewhere in the clip first to defeat drive caching. |
+
+Waits exclude the drive's own response time, and cancelling ends any of them. `--log-frames` adds live `disc_position` updates; keep those apart from title progress, because the drive seeks across unrelated parts of the disc.
+
 ### Report an unknown drive
 
-With the drive idle, collect a local read-only report. No disc is required.
+With the drive idle (no disc needed):
 
 ```sh
 uvrip capture-drive --device /dev/sr0 --output drive-report.json
 ```
 
-The report contains the schema, engine version, vendor, product, revision, and optional firmware date. It excludes serial numbers, device paths, raw responses, disc data, and keys. Inspect the file before sharing. UVRIP sends nothing automatically.
+The report holds the schema, engine version, vendor, product, revision and optional firmware date. It never contains serial numbers, device paths, raw responses, disc data or keys. `--output` creates a new file and never overwrites. UVRIP sends nothing; inspect the file before you share it.
 
 <details>
-<summary><strong>Review a new Pioneer drive or firmware</strong></summary>
+<summary><strong>Fingerprint a new Pioneer drive or firmware</strong></summary>
 
-For a known Pioneer model using direct identification, a reviewer may request a second report with `--pioneer-fingerprint`. It requires an idle drive and may need read/write OS permissions. It uses standard discovery and two fixed reads, with no sample mapping, runtime upload, or fallback.
-
-The v2 report adds `pioneer.prefix_sha256` and `pioneer.selector_sha256`. The hashes help identify firmware. A reviewer still needs to verify the protocol, status response, and transfers independently.
+For a known Pioneer model using direct identification, a reviewer may ask for `--pioneer-fingerprint`. It needs an idle drive and may need read/write permission. It runs standard discovery plus two fixed reads: no sample mapping, no upload, no fallback. The v2 report adds `pioneer.prefix_sha256` and `pioneer.selector_sha256`. These help identify firmware; the protocol, status response and transfers still need independent review.
 
 </details>
 
+## NDJSON protocol
+
+Start one process per command, pass `--json`, read stdout and stderr separately, and wait for exit. `scan` and `rip` stream **protocol v1**: one JSON object per line, each tagged `"v":1`.
+
+```sh
+uvrip scan --device ./disc --json |
+  jq 'select(.type == "result") | .titles[] | {index, playlist, duration_seconds, chapters}'
+```
+
+```json
+{ "index": 0, "playlist": "00100.mpls", "duration_seconds": 4, "chapters": 2 }
+```
+
+A scan result also carries `tracks["0"]` for title 0; each audio and subtitle entry has the PID that `--audio-pids` and `--subtitle-pids` take. Always rip by the result's `index`, even if your UI sorts by duration.
+
+### Frames
+
+**Size your line reader for 1 MiB.** That is the per-frame ceiling, and scan results routinely pass 64 KiB.
+
+| `type` | Fields | Host does |
+| --- | --- | --- |
+| `progress` | `phase`, `fraction` 0..1, optional `bytes_done`, `total_bytes`, `bytes_per_sec`, `eta_seconds` | Draw progress. |
+| `log` | `t_ms`, `level`, `event`, `message`, `fields` | Only with `--log-frames`; may arrive anywhere before the last frame. |
+| `result` | Scan: `disc_name`, `titles`, `selection_ids`, `supports_playlist`, `tracks`. Rip: `path`, optional `read_profile`. | Trust it only after a zero exit status. |
+| `error` | `code`, `message`, optional `detail` | Branch on `code`. Argument errors may only reach stderr. |
+
+```json
+{"v":1,"type":"result","path":"./rips/title_00.mkv"}
+```
+
+`detail` can include the last phase and fraction, byte counts, elapsed time, warning and error counts, a likely cause, the log path and up to 16 recent events, warnings and errors first. Cancellation omits it.
+
+### Reuse a scan
+
+When the scan result says `supports_playlist: true`, a rip can open exactly the playlist you picked instead of re-resolving the disc. Keep three values from **the same scan of the same drive** together:
+
+| Rip option | Title 0 from the example |
+| --- | --- |
+| `--title` | `0`, the scan index (also names the file) |
+| `--playlist` | `00100.mpls`: five digits plus `.mpls`, no path |
+| `--expected-selection` | The full string in `selection_ids["0"]` |
+
+UVRIP opens that playlist, confirms the selection still matches and recomputes storage needs. On `stale_selection`, drop the cached choice and scan again. Older engines and mock scans may omit playlist support: leave out `--playlist`, keep `--expected-selection` when you have it, and UVRIP finds the title by index.
+
+### Cancellation
+
+Pass `--cancel-on-stdin-eof`, hold the child's stdin pipe open, and close it to cancel. Expect exit `130`. A stdin that is already closed cancels immediately. This flag and `--log-frames` both force NDJSON for `scan` and `rip`.
+
+### Exit codes
+
+| Exit | Meaning |
+| ---: | --- |
+| 0 | Success |
+| 2 | Invalid arguments |
+| 10 / 11 / 12 | Drive busy / no disc / access denied |
+| 20 | Read, selection, local key or drive setup failure (see `code`) |
+| 40 | Insufficient space |
+| 50 | Ambiguous playlist |
+| 60 | Mux, verification, protocol or existing output |
+| 130 | Cancelled |
+
 ## Local keys
 
-UVRIP ships without a key database. Keep your local files outside the repository. For protected media, `rip` tries `--keydb`, then `UVRIP_KEYDB`, then the optional `UVRIP_HK_CACHE` archive, then `aacs/KEYDB.cfg` under the following directories. Missing or unmatched files can fall through to the next source.
+UVRIP ships no keys. Keep your own files outside the repository. For protected media, `rip` takes the first source that matches the disc:
 
-| Platform | Search order |
+```text
+--keydb  →  UVRIP_KEYDB  →  UVRIP_HK_CACHE  →  platform directories below
+```
+
+| Platform | Directories searched for `KEYDB.cfg`, in order |
 | --- | --- |
-| Windows | `%APPDATA%`, `%PROGRAMDATA%`, `%USERPROFILE%\.config` |
-| macOS | `~/Library/Preferences`, `~/.config` |
-| Linux | `$XDG_CONFIG_HOME`, `~/.config` |
+| Windows | `%APPDATA%\aacs`, `%PROGRAMDATA%\aacs`, `%USERPROFILE%\.MakeMKV`, `%USERPROFILE%\.config\aacs` |
+| macOS | `~/.MakeMKV`, `~/Library/MakeMKV`, `~/Library/Preferences/aacs`, `$XDG_CONFIG_HOME/aacs`, `~/.config/aacs`, `/Library/Preferences/aacs` |
+| Linux | `$XDG_CONFIG_HOME/aacs`, `~/.config/aacs`, `~/.MakeMKV`, each `$XDG_CONFIG_DIRS/aacs` (default `/etc/xdg/aacs`) |
 
-Mounted-disc commands `check-keys` and `decrypt-clip` require one explicit source and skip drive initialization. See their command help and the [archive format notes](crates/disc-keys/HK-FORMAT.md) for limits.
+Names match case-insensitively, `$XDG_*` paths count only when absolute, and a file reached twice is tried once. Missing or unmatched files fall through. Limits: 128 MiB per file, 64 KiB per matching entry (continuations included). LF, CRLF and CR all parse; long comments and unrelated records are skipped.
 
-## Diagnose a failed scan or rip
+`check-keys` and `decrypt-clip` take one explicit `--keydb` or `--hk-cache` and never prepare the drive. Both accept a drive selector or a mount folder. `check-keys` also reads unmounted discs and `.iso` images; `decrypt-clip` needs a mounted disc. Archive limits live in the [HK format notes](crates/disc-keys/HK-FORMAT.md).
 
-Save one event per line to a file. For example, use a fresh output directory and inspect how long title selection took.
+## Storage and atomic output
+
+1. Write `title_00.mkv.partial` beside the destination.
+2. Re-check the source.
+3. Commit without overwriting: exclusive rename, else hard link, else copy into a newly created file. Only during that copy can the final name appear before the job ends.
+
+| Destination | Plan for, plus 2 GiB headroom |
+| --- | --- |
+| Rename or hard link works | About one title |
+| Separate final copy needed | About two titles while both exist |
+| Out-of-mux Dolby Vision enhancement clips | Extra scratch for those clips during muxing |
+
+Scratch defaults to the output directory; `UVRIP_SCRATCH_DIR` moves it. [Storage checks](crates/cli/src/local_backend/storage.rs) account for shared volumes, and a cross-process reservation ledger stops concurrent rips overbooking a disk. `verify-mkv` checks structure, not decoding, so play the tracks you care about.
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `UVRIP_KEYDB` | `KEYDB.cfg` path, after `--keydb` |
+| `UVRIP_HK_CACHE` | HK cache archive, after `UVRIP_KEYDB` |
+| `UVRIP_READ_PROFILE` | Default read profile; flags win |
+| `UVRIP_SCRATCH_DIR` | Scratch volume for staged clips |
+| `UVRIP_RESERVATION_DIR` | Space reservation ledger (default `$XDG_RUNTIME_DIR/uvrip-space-reservations` or a per-user temp directory) |
+| `UVRIP_LOG_FILE` | Append JSONL events to one file; `off`, `none`, `0` or `false` disables. Beats `UVRIP_LOG_DIR`. |
+| `UVRIP_LOG_DIR` | A new JSONL log per command |
+| `UVRIP_LOG_LEVEL` | `debug` (default), `info`, `warn`, `error` |
+| `UVRIP_VERBOSE` | `1` streams live events to stderr |
+| `UVRIP_ENGINE_MOCK` | `1` mocks drives, scans, rips and compatibility checks |
+| `NO_COLOR`, `TERM=dumb` | Plain terminal output |
+
+`--log-file`, `--log-level` and `--verbose` override their variables.
+
+## Diagnostics
+
+Log every event, then ask the log a question:
 
 ```sh
 uvrip rip --device ./disc --title 0 --output ./debug-rips --log-file ./rip.jsonl
 jq 'select(.event == "title_selected") | .fields | {playlist, reused_scan, lookup_ms}' ./rip.jsonl
 ```
 
-`lookup_ms` measures playlist lookup. Drive preparation, storage checks, and the first clip read can each add time. Use the event timestamps to see where a delay occurred.
+`lookup_ms` covers playlist lookup only. Drive preparation, storage checks and the first clip read add their own time; compare event timestamps to find the gap.
 
-| Symptom | Events to check |
+| Symptom | Events |
 | --- | --- |
-| Long wait before reading | `rip_started`, `title_selected`, `storage_checked`, `rip_source_opened`, `drive_prepared`, `drive_prepare_skipped` |
-| Setup or local key issue | `drive_prepare_failed`, `disc_operation_failed`, `key_source_accepted`, `key_source_rejected` |
-| Slow or interrupted clip | `clip_started`, `slow_read`, `read_retry`, `read_recovered`, `read_failed`, `clip_finished`, `clip_failed` |
-| Repeated data errors | `unit_reread`, `unit_recovered`, `unit_rejected` |
-| Changed input | `media_changed`, `clip_changed` |
-| Final status and throughput | `mux_finished`, `rip_finished`, `rip_failed` |
+| Long wait before reading | `rip_started` `title_selected` `storage_checked` `rip_source_opened` `drive_prepared` `drive_prepare_skipped` |
+| Setup or key trouble | `drive_prepare_failed` `disc_operation_failed` `key_source_accepted` `key_source_rejected` |
+| Slow or interrupted clip | `clip_started` `slow_read` `read_retry` `read_recovered` `read_failed` `clip_finished` `clip_failed` |
+| Drive vanished | `drive_lost` `drive_reprepared` `drive_recovered` `drive_not_recovered` |
+| Where on the disc | `disc_position` (`lba`, `sector_count`, `disc_sectors`, optional `retry_lba`) |
+| Sector errors | `sector_read_failed` `sector_retry_pass` `sectors_recovered` `sectors_unrecoverable` `drive_reset` |
+| Speed during recovery | `drive_reopen` `drive_speed` `drive_speed_refused` `sector_slow_stretch` `sector_slow_stretch_ended` |
+| Repeated data errors | `unit_reread` `unit_recovered` `unit_rejected` |
+| Input changed | `media_changed` `clip_changed` |
+| Outcome and throughput | `mux_finished` `rip_finished` `rip_failed` |
 
-<details>
-<summary><strong>Logging controls and retry timing</strong></summary>
+Failure summaries show the first error, a likely cause, the last progress and the log path. Events never carry key material or key file paths; still check paths, disc labels and clip names before sharing a log.
 
-- `--log-file` or `UVRIP_LOG_FILE` appends to one file. Use `UVRIP_LOG_DIR` for a new log per command.
-- `--log-level` or `UVRIP_LOG_LEVEL` selects `debug` (default), `info`, `warn`, or `error`. Use `--verbose` or `UVRIP_VERBOSE=1` for live events on stderr.
-- A failure summary can show the first error, a possible cause, the last progress, and the log path. Check paths, disc labels, and clip names before sharing logs.
-- A mounted clip read taking at least five seconds triggers `slow_read`. Selected device errors get up to eight additional attempts over about 20 seconds of scheduled waits.
-- Rejected units can trigger four or twelve additional reads depending on the earlier reads and the data pattern. The longer schedule can read elsewhere in the clip to avoid a cached response. These waits exclude the time the drive takes to answer.
+## Crate map
 
-</details>
+Thirteen crates under [`crates/`](crates), pure Rust apart from one small IOKit C shim. Only `scsi` and `transport` may use `unsafe`, scoped to OS calls.
 
-## Development
+| Crate | Owns |
+| --- | --- |
+| [`cli`](crates/cli) | Argument parsing, terminal reports, [protocol v1](crates/cli/src/protocol.rs), backends |
+| [`udf`](crates/udf) | Read-only UDF 1.02 to 2.60 with VDS and metadata mirror failover |
+| [`playlist`](crates/playlist) | MPLS resolution: bounded HDMV VM, static BD-J scan, ambiguity gating |
+| [`bdmv-mux`](crates/bdmv-mux) | Multi-clip BDMV demux and Matroska mux |
+| [`mkv-verify`](crates/mkv-verify) | EBML and elementary-stream structure checks |
+| [`disc-keys`](crates/disc-keys) · [`crypto`](crates/crypto) | Local key resolution, unbuffered content reads, AACS primitives |
+| [`scsi`](crates/scsi) | SPTI, `SG_IO` and IOKit pass-through, drive listing, eject |
+| [`transport`](crates/transport) | Read profiles, transfer limits, six-stage recovery, leases, space ledger, no-clobber publish |
+| [`drive-init`](crates/drive-init) | LG and Pioneer profiles, 119 checked runtimes, initialization protocols |
+| [`domain`](crates/domain) · [`diag`](crates/diag) | Drive, title and track policy; structured diagnostic events |
+| [`testgen`](crates/testgen) | Synthetic unencrypted discs, streams and fault-injecting transports |
 
-Run these commands from `engine/`. The first exercises a generated BDMV folder through the CLI, including scan, rip, and verification. The second runs the whole workspace. The suite can enumerate local drives but needs no loaded disc or key files.
+From `engine/`, the end-to-end test drives a generated BDMV folder through scan, rip and verify via the real CLI; the second command runs everything. Neither needs a disc or key files.
 
 ```sh
 cargo test --locked -p uvrip-cli --test cli_contract cli_scan_rip_verify_end_to_end_on_real_bdmv_directory
 cargo test --workspace --locked
 ```
 
-| Start here | For changes to |
-| --- | --- |
-| [CLI](crates/cli) · [Protocol](crates/cli/src/protocol.rs) | Arguments, terminal reports, and host integration |
-| [Playlist](crates/playlist) · [UDF](crates/udf) | Title selection and disc images |
-| [Muxer](crates/bdmv-mux) · [Verifier](crates/mkv-verify) | Stream handling and Matroska structure |
-| [SCSI](crates/scsi) · [Transport](crates/transport) · [Drive setup](crates/drive-init) | Device access, reservations, and preparation |
+From the repository root, `make lint test build` runs `cargo fmt --check`, Clippy with `-D warnings`, the workspace tests and the release build.
 
 [Contributing](../CONTRIBUTING.md) · [Performance](PERFORMANCE.md) · [MIT license](LICENSE) · [Back to UVRIP](../README.md)

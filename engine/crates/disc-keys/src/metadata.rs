@@ -273,22 +273,54 @@ pub(crate) fn read_media_keys(root: &Path) -> Result<MediaKeys> {
 }
 
 pub(crate) fn clip_source(root: &Path, clip: &Path) -> Result<PathBuf> {
+    let mut parts = Vec::with_capacity(3);
+    for component in clip.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir => {
+                return Err(fail(
+                    "source_io",
+                    "choose an M2TS file directly in the mounted disc STREAM directory",
+                ));
+            }
+        }
+    }
+    let [bdmv_part, stream_part, file_part] = parts.as_slice() else {
+        return Err(fail(
+            "source_io",
+            "choose an M2TS file directly in the mounted disc STREAM directory",
+        ));
+    };
+    if !bdmv_part.eq_ignore_ascii_case("BDMV") || !stream_part.eq_ignore_ascii_case("STREAM") {
+        return Err(fail(
+            "source_io",
+            "choose an M2TS file directly in the mounted disc STREAM directory",
+        ));
+    }
+    let Some(file_name) = file_part.to_str() else {
+        return Err(fail(
+            "source_io",
+            "choose an M2TS file directly in the mounted disc STREAM directory",
+        ));
+    };
+    if !Path::new(file_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m2ts"))
+    {
+        return Err(fail(
+            "source_io",
+            "choose an M2TS file directly in the mounted disc STREAM directory",
+        ));
+    }
     let bdmv = member(root, root, "BDMV", true)?
         .ok_or_else(|| fail("source_io", "BDMV directory is missing"))?;
     let stream = member(root, &bdmv, "STREAM", true)?
         .ok_or_else(|| fail("source_io", "STREAM directory is missing"))?;
-    let full = root.join(clip);
-    let meta = fs::symlink_metadata(&full)
-        .map_err(|_| fail("source_io", "cannot inspect the selected clip"))?;
-    if !meta.is_file() || is_link_like(&meta) {
-        return Err(fail(
-            "source_io",
-            "the selected clip must be a regular file",
-        ));
-    }
-    let path = full
-        .canonicalize()
-        .map_err(|_| fail("source_io", "cannot resolve the selected clip"))?;
+    let path = member(root, &stream, file_name, false)?
+        .ok_or_else(|| fail("source_io", "cannot inspect the selected clip"))?;
     if path.parent() != Some(stream.as_path())
         || !path
             .extension()

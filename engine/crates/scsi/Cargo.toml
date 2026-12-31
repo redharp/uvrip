@@ -19,6 +19,7 @@ cast_lossless = "allow"
 
 [dependencies]
 uvrip-drive-init = { path = "../drive-init" }
+uvrip-transport = { path = "../transport" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

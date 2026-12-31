@@ -659,3 +659,218 @@ fn dir_bdmv_source_matches_memory_source_byte_for_byte() {
     assert_eq!(mem_mkv, dir_mkv);
     assert!(verify_mkv_bytes(&dir_mkv).expect("verify dir MKV").passed);
 }
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn dir_bdmv_source_resolves_uppercase_extensions_and_lowercase_dirs_case_insensitively() {
+    // Regression: on Linux and case-sensitive macOS volumes, BDMV backups with
+    // uppercase extensions (.MPLS/.CLPI/.M2TS) or lowercase directories
+    // (bdmv/playlist/clipinf/stream) previously failed with NotFound.
+    let mut mem = build_synthetic_multi_clip_bdmv();
+    let mpls_bytes = mem.playlists.remove("00100").expect("synthetic playlist");
+    mem.insert_mpls("00800", mpls_bytes);
+
+    let opts = MuxPipelineOptions {
+        video_hvcc: build_hvcc_config(),
+        ..MuxPipelineOptions::default()
+    };
+    let expected_mkv = mux_bdmv_playlist(&mem, "00800.mpls", Cursor::new(Vec::new()), &opts)
+        .expect("mux from memory")
+        .finish
+        .writer
+        .into_inner();
+
+    let layouts = [
+        ("uppercase-ext", "BDMV", "PLAYLIST", "CLIPINF", "STREAM"),
+        ("lowercase-dirs", "bdmv", "playlist", "clipinf", "stream"),
+    ];
+
+    for (label, bdmv_dir, playlist_dir, clipinf_dir, stream_dir) in layouts {
+        let guard = TempDirGuard::new(&format!("uvrip-bdmv-case-{label}"));
+        let bdmv_root = guard.0.join(bdmv_dir);
+        fs::create_dir_all(bdmv_root.join(playlist_dir)).expect("create playlist dir");
+        fs::create_dir_all(bdmv_root.join(clipinf_dir)).expect("create clipinf dir");
+        fs::create_dir_all(bdmv_root.join(stream_dir)).expect("create stream dir");
+
+        for (k, v) in &mem.playlists {
+            fs::write(bdmv_root.join(playlist_dir).join(format!("{k}.MPLS")), v)
+                .expect("write MPLS");
+        }
+        for (k, v) in &mem.clips {
+            fs::write(bdmv_root.join(clipinf_dir).join(format!("{k}.CLPI")), v)
+                .expect("write CLPI");
+        }
+        for (k, v) in &mem.streams {
+            fs::write(bdmv_root.join(stream_dir).join(format!("{k}.M2TS")), v).expect("write M2TS");
+        }
+
+        let dir_src = DirBdmvSource::new(&guard.0);
+        assert_eq!(
+            dir_src.read_mpls("00800").expect("read_mpls"),
+            mem.playlists["00800"],
+            "layout={label}"
+        );
+        assert_eq!(
+            dir_src.read_clpi("00001").expect("read_clpi"),
+            mem.clips["00001"],
+            "layout={label}"
+        );
+        assert_eq!(
+            dir_src.read_m2ts("00001").expect("read_m2ts"),
+            mem.streams["00001"],
+            "layout={label}"
+        );
+
+        let mut streamed = Vec::new();
+        dir_src
+            .stream_m2ts("00001", &mut |chunk, _, _| {
+                streamed.extend_from_slice(chunk);
+                Ok(())
+            })
+            .expect("stream_m2ts");
+        assert_eq!(streamed, mem.streams["00001"], "layout={label}");
+
+        let summary = mux_bdmv_playlist(&dir_src, "00800.mpls", Cursor::new(Vec::new()), &opts)
+            .expect("mux case-insensitive BDMV directory");
+        assert_eq!(
+            summary.ep_map_seeks_used, 1,
+            "EP_map seek must resolve CLPI case-insensitively for layout={label}"
+        );
+        let dir_mkv = summary.finish.writer.into_inner();
+        assert_eq!(expected_mkv, dir_mkv, "layout={label}");
+        assert!(
+            verify_mkv_bytes(&dir_mkv).expect("verify dir MKV").passed,
+            "layout={label}"
+        );
+    }
+}
+
+#[test]
+fn dir_bdmv_source_rejects_path_traversal_and_fallback_symlinks() {
+    // Regression: single-component validation must block traversal names, and
+    // case-insensitive fallback resolution must not follow symlinks.
+    let guard = TempDirGuard::new("uvrip-bdmv-safety");
+    fs::create_dir_all(guard.0.join("BDMV/PLAYLIST")).expect("create PLAYLIST");
+    fs::create_dir_all(guard.0.join("BDMV/CLIPINF")).expect("create CLIPINF");
+    fs::create_dir_all(guard.0.join("BDMV/STREAM")).expect("create STREAM");
+    let secret = guard.0.join("secret.mpls");
+    fs::write(&secret, b"outside-bdmv").expect("write secret");
+
+    let dir_src = DirBdmvSource::new(&guard.0);
+    for bad in ["../secret", "sub/00800", r"sub\00800", "..", ".", ""] {
+        assert!(
+            matches!(
+                dir_src.read_mpls(bad),
+                Err(PipelineError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "read_mpls must reject traversal name {bad:?}"
+        );
+        assert!(
+            matches!(
+                dir_src.read_clpi(bad),
+                Err(PipelineError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "read_clpi must reject traversal name {bad:?}"
+        );
+        assert!(
+            matches!(
+                dir_src.read_m2ts(bad),
+                Err(PipelineError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "read_m2ts must reject traversal name {bad:?}"
+        );
+        assert!(
+            matches!(
+                dir_src.stream_m2ts(bad, &mut |_, _, _| Ok(())),
+                Err(PipelineError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "stream_m2ts must reject traversal name {bad:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Symlinked exact-case and uppercase-extension files inside PLAYLIST must both be rejected.
+        symlink(&secret, guard.0.join("BDMV/PLAYLIST/00800.MPLS")).expect("symlink file");
+        assert!(
+            matches!(
+                dir_src.read_mpls("00800"),
+                Err(PipelineError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "fallback file lookup must reject symlinked 00800.MPLS"
+        );
+        symlink(&secret, guard.0.join("BDMV/PLAYLIST/00801.mpls")).expect("symlink exact file");
+        assert!(
+            matches!(
+                dir_src.read_mpls("00801"),
+                Err(PipelineError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "exact-case lookup must reject symlinked 00801.mpls"
+        );
+
+        // Symlinked BDMV / bdmv / PLAYLIST directories must be rejected on both exact and fallback paths.
+        let sym_guard = TempDirGuard::new("uvrip-bdmv-symdir");
+        let real_bdmv = sym_guard.0.join("real_target");
+        fs::create_dir_all(real_bdmv.join("PLAYLIST")).expect("create real target");
+        fs::write(real_bdmv.join("PLAYLIST/00800.mpls"), b"linked-data").expect("write target");
+
+        for (tag, dir_name) in [("lower", "bdmv"), ("upper", "BDMV")] {
+            let disc_root = sym_guard.0.join(format!("disc-{tag}"));
+            fs::create_dir_all(&disc_root).expect("create disc root");
+            symlink(&real_bdmv, disc_root.join(dir_name)).expect("symlink bdmv dir");
+
+            let sym_src = DirBdmvSource::new(&disc_root);
+            assert!(
+                matches!(
+                    sym_src.read_mpls("00800"),
+                    Err(PipelineError::Io { ref source, .. })
+                        if source.kind() == std::io::ErrorKind::NotFound
+                ),
+                "BDMV dir lookup must reject symlinked {dir_name} dir"
+            );
+        }
+
+        let sym_folder_disc = sym_guard.0.join("disc-sym-playlist");
+        fs::create_dir_all(sym_folder_disc.join("BDMV")).expect("create BDMV");
+        symlink(
+            real_bdmv.join("PLAYLIST"),
+            sym_folder_disc.join("BDMV/PLAYLIST"),
+        )
+        .expect("symlink PLAYLIST dir");
+        let sym_folder_src = DirBdmvSource::new(&sym_folder_disc);
+        assert!(
+            matches!(
+                sym_folder_src.read_mpls("00800"),
+                Err(PipelineError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound
+            ),
+            "exact folder lookup must reject symlinked PLAYLIST dir"
+        );
+    }
+}

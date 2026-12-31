@@ -2,6 +2,8 @@
 //! `uvrip` processes from oversubscribing the same filesystem volume.
 
 use std::env;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +13,7 @@ use crate::coordinator::{MountBudget, StorageError, StorageReservationTracker};
 #[cfg(windows)]
 use crate::platform::WindowsMutexGuard;
 #[cfg(unix)]
-use crate::platform::{flock_exclusive_blocking, flock_try_exclusive};
+use crate::platform::{current_euid, flock_exclusive_blocking, flock_try_exclusive};
 
 static NEXT_LEDGER_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -112,9 +114,20 @@ impl Default for SpaceLedger {
 }
 
 impl SpaceLedger {
-    /// Uses `UVRIP_RESERVATION_DIR` when set, otherwise a directory inside `std::env::temp_dir()`.
+    /// Uses `UVRIP_RESERVATION_DIR` when set; on Unix prefers an absolute
+    /// `$XDG_RUNTIME_DIR/uvrip-space-reservations` and otherwise a per-UID
+    /// directory inside `std::env::temp_dir()`; on non-Unix falls back to a
+    /// directory inside `std::env::temp_dir()`.
     #[must_use]
     pub fn new() -> Self {
+        #[cfg(unix)]
+        let dir = resolve_default_ledger_dir_unix(
+            env::var_os("UVRIP_RESERVATION_DIR").as_deref(),
+            env::var_os("XDG_RUNTIME_DIR").as_deref(),
+            &env::temp_dir(),
+            current_euid(),
+        );
+        #[cfg(not(unix))]
         let dir = env::var_os("UVRIP_RESERVATION_DIR")
             .filter(|v| !v.is_empty())
             .map_or_else(
@@ -150,7 +163,7 @@ impl SpaceLedger {
             }));
         }
 
-        fs::create_dir_all(&self.dir)?;
+        ensure_ledger_dir(&self.dir)?;
 
         // Coalesce requests targeting the same mount_key and sort keys deterministically
         // so cross-process volume locks are always acquired in canonical order.
@@ -351,7 +364,43 @@ impl Drop for SpaceLedgerGuard {
     }
 }
 
-fn mount_hash(mount_key: &str) -> String {
+#[cfg(unix)]
+#[must_use]
+fn resolve_default_ledger_dir_unix(
+    override_dir: Option<&OsStr>,
+    xdg_runtime_dir: Option<&OsStr>,
+    temp_dir: &Path,
+    euid: u32,
+) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = xdg_runtime_dir
+        .filter(|v| !v.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+    {
+        return xdg.join("uvrip-space-reservations");
+    }
+    temp_dir.join(format!("uvrip-space-reservations-{euid}"))
+}
+
+#[cfg(unix)]
+fn ensure_ledger_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn ensure_ledger_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+pub(crate) fn mount_hash(mount_key: &str) -> String {
     // Stable 64-bit FNV-1a hex digest so lock/record filenames stay short and FS-safe.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in mount_key.as_bytes() {
@@ -394,9 +443,16 @@ fn create_locked_record_file(path: &Path, payload: &[u8]) -> io::Result<File> {
 
 #[cfg(unix)]
 fn read_live_record(path: &Path) -> io::Result<Option<LedgerRecord>> {
-    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+    let mut file = match OpenOptions::new().read(true).open(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(err) => return Err(err),
     };
     if flock_try_exclusive(&file)? {
@@ -485,4 +541,141 @@ fn read_live_record(path: &Path) -> io::Result<Option<LedgerRecord>> {
         return Ok(None);
     };
     Ok(LedgerRecord::decode(&raw))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_default_ledger_dir_prefers_override_then_absolute_xdg_then_per_uid_temp() {
+        let tmp = Path::new("/tmp");
+        assert_eq!(
+            resolve_default_ledger_dir_unix(
+                Some(OsStr::new("/custom/ledger")),
+                Some(OsStr::new("/run/user/1000")),
+                tmp,
+                1000,
+            ),
+            PathBuf::from("/custom/ledger")
+        );
+        assert_eq!(
+            resolve_default_ledger_dir_unix(None, Some(OsStr::new("/run/user/1000")), tmp, 1000),
+            PathBuf::from("/run/user/1000/uvrip-space-reservations")
+        );
+        // Empty or relative XDG_RUNTIME_DIR must be ignored in favor of per-UID temp dir.
+        assert_eq!(
+            resolve_default_ledger_dir_unix(None, Some(OsStr::new("")), tmp, 1000),
+            PathBuf::from("/tmp/uvrip-space-reservations-1000")
+        );
+        assert_eq!(
+            resolve_default_ledger_dir_unix(None, Some(OsStr::new("relative/runtime")), tmp, 1000),
+            PathBuf::from("/tmp/uvrip-space-reservations-1000")
+        );
+        assert_eq!(
+            resolve_default_ledger_dir_unix(None, None, tmp, 4242),
+            PathBuf::from("/tmp/uvrip-space-reservations-4242")
+        );
+    }
+
+    #[test]
+    fn unix_space_ledger_creates_0700_dir_and_reads_readonly_0444_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = NEXT_LEDGER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = env::temp_dir().join(format!(
+            "uvrip-ledger-uid-test-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ledger_dir = root.join("ledger");
+
+        // SpaceLedger::new() must point inside an absolute XDG_RUNTIME_DIR or per-UID dir.
+        let default_ledger = SpaceLedger::new();
+        let default_name = default_ledger
+            .dir()
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("");
+        assert!(
+            default_name == "uvrip-space-reservations"
+                || default_name == format!("uvrip-space-reservations-{}", current_euid())
+                || env::var_os("UVRIP_RESERVATION_DIR").is_some_and(|v| !v.is_empty()),
+            "unexpected default SpaceLedger dir: {}",
+            default_ledger.dir().display()
+        );
+
+        let ledger = SpaceLedger::in_dir(&ledger_dir);
+        let tracker = StorageReservationTracker::with_headroom(0);
+        let initial_guard = ledger
+            .reserve_volumes(
+                &tracker,
+                &[VolumeReservationRequest {
+                    mount_key: "mode-check".to_owned(),
+                    required_bytes: 1024,
+                    available_bytes: 8192,
+                    partial_path: None,
+                }],
+            )
+            .expect("ledger io")
+            .expect("fits");
+        let mode = fs::metadata(&ledger_dir)
+            .expect("ledger dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "ledger directory must be created with 0o700");
+        drop(initial_guard);
+
+        // Write a locked .resv record from a peer tracker and make it 0o444 (read-only).
+        let peer_record = LedgerRecord {
+            pid: std::process::id(),
+            tracker_id: tracker.tracker_id().saturating_add(999),
+            mount_key: "ro-vol".to_owned(),
+            reserved_bytes: 4096,
+            partial_path: None,
+        };
+        let ro_path = ledger_dir.join(format!("uvrip-resv-{}-peer-ro.resv", mount_hash("ro-vol")));
+        let locked_file =
+            create_locked_record_file(&ro_path, &peer_record.encode()).expect("create locked resv");
+        fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+
+        // read_live_record must succeed via O_RDONLY + flock on a 0o444 file.
+        let decoded = read_live_record(&ro_path)
+            .expect("read_live_record on 0444")
+            .expect("live locked record decoded");
+        assert_eq!(decoded.mount_key, "ro-vol");
+        assert_eq!(decoded.reserved_bytes, 4096);
+
+        // Verify reserve_volumes observes the 0o444 peer reservation (4096 + 4096 > 6000).
+        let err = ledger
+            .reserve_volumes(
+                &tracker,
+                &[VolumeReservationRequest {
+                    mount_key: "ro-vol".to_owned(),
+                    required_bytes: 4096,
+                    available_bytes: 6000,
+                    partial_path: None,
+                }],
+            )
+            .expect("ledger io")
+            .expect_err("must account for 0o444 peer reservation");
+        assert!(matches!(err, StorageError::InsufficientSpace { .. }));
+
+        // Foreign unreadable 0o000 .resv file must be skipped gracefully (when non-root).
+        let foreign_path =
+            ledger_dir.join(format!("uvrip-resv-{}-foreign.resv", mount_hash("ro-vol")));
+        fs::write(&foreign_path, b"foreign").expect("write foreign resv");
+        fs::set_permissions(&foreign_path, fs::Permissions::from_mode(0o000)).expect("chmod 0000");
+        if current_euid() != 0 {
+            assert!(read_live_record(&foreign_path)
+                .expect("PermissionDenied must be skipped")
+                .is_none());
+        }
+
+        let _ = fs::set_permissions(&foreign_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o600));
+        drop(locked_file);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

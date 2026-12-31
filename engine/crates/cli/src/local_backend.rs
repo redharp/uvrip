@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use uvrip_bdmv_mux::mkv::MkvError;
@@ -23,22 +24,32 @@ use uvrip_bdmv_mux::pipeline::{
     PipelineError, CODING_HEVC, CODING_PGS,
 };
 use uvrip_diag::{event, Level};
+use uvrip_disc_keys::content_file::DriveRecovery;
 use uvrip_disc_keys::DiscKeyContext;
 use uvrip_domain::disc_id::{matrix256, thediscdb_content_hash};
 use uvrip_domain::{
     drive_id, AudioMode, CompatibilityInfo, DriveInfo, RipMode, SubtitleMode, TitleInfo,
     TrackDescriptor,
 };
+use uvrip_drive_init::scsi::ScsiTransport;
 use uvrip_playlist::{
     normalize_playlist_name, resolve_playlists, CrossValidationConfig, HdmvVmConfig,
     PlaylistResolutionInput, ResolutionOutcome,
 };
-use uvrip_scsi::{extract_windows_drive_letter, list_optical_drives, volume_label_for_path};
+#[cfg(any(windows, target_os = "linux"))]
+use uvrip_scsi::list_optical_drives;
+use uvrip_scsi::{extract_windows_drive_letter, volume_label_for_path, ScsiOpticalTransport};
+#[cfg(any(not(target_os = "macos"), test))]
+use uvrip_transport::ReadCommand;
 use uvrip_transport::{
-    DriveKey, DriveLeaseRegistry, FilesystemSpace, PartialFileGuard, PublicationMode,
+    CancelFlag, DriveKey, DriveLeaseRegistry, FilesystemSpace, NoopIntegrityVerifier,
+    PartialFileGuard, PublicationMode, ReadProfile, RecoveringReader, RecoveryConfig,
     RipCoordinator, SpaceLedger,
 };
-use uvrip_udf::{FileSectorReader, UdfBdmvSource, UdfError, UdfVolume};
+use uvrip_udf::{
+    ChunkRereadAction, FileSectorReader, SectorReader, TransportSectorReader, UdfBdmvSource,
+    UdfError, UdfVolume,
+};
 
 use crate::key_commands::key_error;
 use crate::protocol::{
@@ -48,6 +59,8 @@ use crate::protocol::{
 use crate::rip_source::{selection_id, RipSource};
 
 mod bdmt;
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -62,6 +75,11 @@ const MAX_DISC_WALK_DEPTH: usize = 8;
 const MAX_BDJ_WALK_DEPTH: usize = 4;
 const MAX_BDJ_MANIFEST_FILES: usize = 256;
 const MAX_BDJ_MANIFEST_BYTES: u64 = 1_048_576;
+const MAX_CASE_INSENSITIVE_DIR_ENTRIES: usize = 16_384;
+
+/// Reread decision callback invoked when a streamed UDF clip chunk is rejected.
+pub type ChunkRereadCallback<'a> =
+    dyn FnMut(&PipelineError, usize, u64, u64) -> Result<ChunkRereadAction, PipelineError> + 'a;
 
 /// Extended read-only catalog over a [`BdmvSource`], allowing both local
 /// `BDMV/` directories and future UDF 2.50 `.iso` sources to share the exact
@@ -118,14 +136,125 @@ pub trait BdmvCatalogSource: BdmvSource {
     fn bdmt_metadata(&self) -> BdmtMetadata {
         BdmtMetadata::default()
     }
+
+    /// Returns `true` when optical drive preparation has already been handled
+    /// before opening this catalog (e.g. a live SCSI optical transport whose
+    /// drive reservation would conflict with a nested open).
+    fn optical_drive_prepared(&self) -> bool {
+        false
+    }
+
+    /// A mounted fallback can reuse setup performed before trying direct reads.
+    fn mounted_drive_recovery(&self, _cancel: &CancelToken) -> Option<DriveRecovery> {
+        None
+    }
+
+    /// Returns `true` when this catalog implements [`Self::stream_m2ts_with_reread`]
+    /// with cancellable retry waits and optional seek-away cache flushing.
+    fn supports_reread_hook(&self) -> bool {
+        false
+    }
+
+    /// Streams `BDMV/STREAM/<clip_name>.m2ts`, consulting `on_reread` when a chunk
+    /// is rejected by `on_chunk`.
+    fn stream_m2ts_with_reread(
+        &self,
+        clip_name: &str,
+        on_chunk: &mut ClipChunkSink<'_>,
+        _on_reread: &mut ChunkRereadCallback<'_>,
+    ) -> Result<(), PipelineError> {
+        self.stream_m2ts(clip_name, on_chunk)
+    }
+}
+
+/// Parses a validated macOS `ioreg:<16-hex>` registry selector into its non-zero
+/// `IOKit` registry entry ID.
+#[must_use]
+pub(crate) fn parse_macos_ioreg_selector(device: &str) -> Option<u64> {
+    let hex = device.trim().strip_prefix("ioreg:")?;
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok().filter(|&id| id != 0)
+}
+
+/// Returns `true` when `device` is a valid macOS `ioreg:<16-hex>` drive selector.
+#[must_use]
+pub(crate) fn is_macos_ioreg_selector(device: &str) -> bool {
+    parse_macos_ioreg_selector(device).is_some()
+}
+
+/// Resolves a single child directory or regular file inside `parent` case-insensitively.
+/// Tries exact case first (zero extra syscall cost on normal discs), then falls back to
+/// a bounded deterministic ASCII case-insensitive directory scan, rejecting symlinks.
+#[must_use]
+pub(crate) fn resolve_child_entry(
+    parent: &Path,
+    expected: &str,
+    expect_dir: bool,
+) -> Option<PathBuf> {
+    if expected.is_empty()
+        || expected == "."
+        || expected == ".."
+        || expected.contains('/')
+        || expected.contains('\\')
+    {
+        return None;
+    }
+    let exact = parent.join(expected);
+    if let Ok(meta) = fs::symlink_metadata(&exact) {
+        if !meta.file_type().is_symlink()
+            && if expect_dir {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            }
+        {
+            return Some(exact);
+        }
+    }
+    let entries = fs::read_dir(parent).ok()?;
+    let mut matches = Vec::new();
+    for (idx, entry) in entries.flatten().enumerate() {
+        if idx >= MAX_CASE_INSENSITIVE_DIR_ENTRIES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let ok_kind = if expect_dir {
+            ft.is_dir()
+        } else {
+            ft.is_file()
+        };
+        if !ok_kind {
+            continue;
+        }
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+        {
+            matches.push(entry.path());
+        }
+    }
+    matches.sort();
+    matches.into_iter().next()
 }
 
 /// Returns `true` when `device` names an optical drive path (a bare Windows
-/// drive letter such as `L:`, `L:\`, `\\.\L:`, or a Unix optical device node)
-/// rather than a local BDMV directory, UNC path, or `.iso` image file.
+/// drive letter such as `L:`, `L:\`, `\\.\L:`, a Unix optical device node, or a
+/// macOS `ioreg:<16-hex>` drive selector) rather than a local BDMV directory,
+/// UNC path, or `.iso` image file.
 #[must_use]
 pub(crate) fn is_optical_device_path(device: &str) -> bool {
     let trimmed = device.trim();
+    if is_macos_ioreg_selector(trimmed) {
+        return true;
+    }
     if extract_windows_drive_letter(trimmed).is_some() {
         let bytes = trimmed.as_bytes();
         return matches!(
@@ -151,9 +280,9 @@ pub(crate) fn is_optical_device_path(device: &str) -> bool {
     false
 }
 
-/// Normalizes OS drive specifiers (`E:`, `\\.\E:`, or a mounted Linux `/dev/srN`
-/// or macOS `/dev/diskN`) into the corresponding filesystem root path when probing
-/// local BDMV trees.
+/// Normalizes OS drive specifiers (`E:`, `\\.\E:`, a mounted Linux `/dev/srN`,
+/// or a macOS `/dev/diskN` / `ioreg:<16-hex>`) into the corresponding filesystem
+/// root path when probing local BDMV trees.
 #[must_use]
 pub fn resolve_local_source_path(device: &str) -> PathBuf {
     let trimmed = device.trim();
@@ -177,26 +306,42 @@ pub fn resolve_local_source_path(device: &str) -> PathBuf {
         }
     }
     #[cfg(target_os = "macos")]
-    if trimmed.starts_with("/dev/") {
-        if let Some(mount) = uvrip_transport::resolve_macos_mountpoint(trimmed) {
-            return mount;
+    {
+        if let Some(registry_id) = parse_macos_ioreg_selector(trimmed) {
+            if let Some((_, hw)) = uvrip_scsi::optical_services()
+                .into_iter()
+                .find(|(id, _)| *id == registry_id)
+            {
+                if hw.device.starts_with("/dev/") {
+                    return uvrip_transport::resolve_macos_mountpoint(&hw.device)
+                        .unwrap_or_else(|| PathBuf::from(hw.device));
+                }
+            }
+            return PathBuf::from(trimmed);
+        }
+        if trimmed.starts_with("/dev/") {
+            if let Some(mount) = uvrip_transport::resolve_macos_mountpoint(trimmed) {
+                return mount;
+            }
         }
     }
     PathBuf::from(trimmed)
 }
 
 /// Resolves the `BDMV` directory root when `path` is either `<disc_root>`
-/// containing `BDMV/PLAYLIST` or `<disc_root>/BDMV` containing `PLAYLIST`.
+/// containing `BDMV/PLAYLIST` or `<disc_root>/BDMV` containing `PLAYLIST`
+/// (case-insensitively on case-sensitive filesystems, rejecting symlinks).
 #[must_use]
 pub fn resolve_bdmv_root(path: &Path) -> Option<PathBuf> {
     if !path.is_dir() {
         return None;
     }
-    let nested = path.join("BDMV");
-    if nested.join("PLAYLIST").is_dir() {
-        return Some(nested);
+    if let Some(nested) = resolve_child_entry(path, "BDMV", true) {
+        if resolve_child_entry(&nested, "PLAYLIST", true).is_some() {
+            return Some(nested);
+        }
     }
-    if path.join("PLAYLIST").is_dir() {
+    if resolve_child_entry(path, "PLAYLIST", true).is_some() {
         return Some(path.to_path_buf());
     }
     None
@@ -226,10 +371,17 @@ pub fn is_local_bdmv_source(path: &Path) -> bool {
     is_bdmv_directory(path) || is_udf_image_file(path)
 }
 
-/// UDF 2.50/2.60 image [`BdmvCatalogSource`] backed by [`UdfBdmvSource`].
+/// Sector reader backed by [`ScsiOpticalTransport`] and [`RecoveringReader`].
+pub type OpticalTransportSectorReader<T> =
+    TransportSectorReader<ScsiOpticalTransport<T>, NoopIntegrityVerifier>;
+
+/// [`UdfBdmvCatalog`] reading optical sectors directly over [`ScsiOpticalTransport`].
+pub type OpticalUdfBdmvCatalog<T> = UdfBdmvCatalog<OpticalTransportSectorReader<T>>;
+
+/// UDF 2.50/2.60 image or optical-transport [`BdmvCatalogSource`] backed by [`UdfBdmvSource`].
 #[derive(Debug)]
-pub struct UdfBdmvCatalog {
-    inner: UdfBdmvSource<FileSectorReader>,
+pub struct UdfBdmvCatalog<R: SectorReader = FileSectorReader> {
+    inner: UdfBdmvSource<R>,
     image_path: PathBuf,
     disc_label: String,
     bdmt: BdmtMetadata,
@@ -237,24 +389,74 @@ pub struct UdfBdmvCatalog {
     disc_files: Vec<(String, u64)>,
     index_bdmv: Option<Vec<u8>>,
     movie_object_bdmv: Option<Vec<u8>>,
+    bdj_manifests: Vec<(String, String)>,
+    optical_drive_prepared: bool,
 }
 
-impl UdfBdmvCatalog {
+fn open_udf_reader(path: &Path) -> Result<FileSectorReader, UdfError> {
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/dev") {
+        let device = path.to_string_lossy();
+        let (file, sectors) = uvrip_scsi::open_optical_disk(&device)
+            .map_err(|source| UdfError::Io { lba: None, source })?;
+        return Ok(FileSectorReader::with_sector_count(file, sectors));
+    }
+    FileSectorReader::open(path)
+}
+
+impl UdfBdmvCatalog<FileSectorReader> {
     /// Opens an unencrypted UDF optical image file containing a BDMV tree.
     pub fn open(path: &Path) -> Result<Self, EngineError> {
+        Self::open_with_profile(path, None)
+    }
+
+    /// Opens a UDF optical image file containing a BDMV tree, optionally
+    /// configuring `FileSectorReader` and `UdfBdmvSource` with `read_profile`.
+    pub fn open_with_profile(
+        path: &Path,
+        read_profile: Option<ReadProfile>,
+    ) -> Result<Self, EngineError> {
         if path.is_dir() {
             return Err(EngineError::NoDisc(format!(
                 "no unencrypted BDMV directory found at {}",
                 path.display()
             )));
         }
-        let reader = FileSectorReader::open(path).map_err(|err| map_udf_open_error(path, &err))?;
+        let mut reader = open_udf_reader(path).map_err(|err| map_udf_open_error(path, &err))?;
+        if let Some(profile) = read_profile {
+            reader = reader.with_max_chunk_sectors(profile.chunk_sectors());
+        }
+        Self::open_with_reader(reader, path, read_profile)
+    }
+}
+
+impl<R: SectorReader> UdfBdmvCatalog<R> {
+    /// Opens a UDF BDMV catalog over an arbitrary [`SectorReader`] (such as
+    /// [`FileSectorReader`] or [`TransportSectorReader`]).
+    pub fn open_with_reader(
+        reader: R,
+        source_path: impl Into<PathBuf>,
+        read_profile: Option<ReadProfile>,
+    ) -> Result<Self, EngineError> {
+        let image_path = source_path.into();
         let mut inner = UdfBdmvSource::open(reader).map_err(|err| {
             EngineError::ReadError(format!(
                 "failed to parse UDF volume {}: {err}",
-                path.display()
+                image_path.display()
             ))
         })?;
+        if let Some(profile) = read_profile {
+            inner = inner.with_read_profile(profile);
+        }
+        Self::from_udf_source(inner, image_path)
+    }
+
+    /// Builds a catalog from an already-opened [`UdfBdmvSource`].
+    pub fn from_udf_source(
+        mut inner: UdfBdmvSource<R>,
+        source_path: impl Into<PathBuf>,
+    ) -> Result<Self, EngineError> {
+        let image_path = source_path.into();
         let bdmt = read_bdmt_from_udf(&mut inner);
         let raw_label = inner.volume_label();
         let disc_label = bdmt
@@ -265,30 +467,43 @@ impl UdfBdmvCatalog {
                 (!trimmed.is_empty()).then(|| trimmed.to_owned())
             })
             .or_else(|| {
-                path.file_stem()
+                let path_str = image_path.to_string_lossy();
+                if is_optical_device_path(&path_str) || path_str.starts_with("/dev/") {
+                    return None;
+                }
+                image_path
+                    .file_stem()
                     .and_then(|s| s.to_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "UDF_DISC".to_owned());
-        let disc_files = match inner.collect_bdmv_stream_sizes() {
-            Ok(files) => files,
-            Err(UdfError::FileNotFound(_)) => Vec::new(),
-            Err(err) => {
-                return Err(EngineError::ReadError(format!(
-                    "failed to read UDF BDMV stream sizes in {}: {err}",
-                    path.display()
-                )));
-            }
-        };
+        let (udf_bdmv_dir, disc_files) =
+            collect_udf_bdmv_disc_files(inner.volume_mut()).map_err(|err| {
+                EngineError::ReadError(format!(
+                    "failed to read UDF BDMV file tree in {}: {err}",
+                    image_path.display()
+                ))
+            })?;
         let mut stream_sizes = HashMap::new();
         for (rel_path, size) in &disc_files {
-            if let Some(file_name) = rel_path.rsplit('/').next() {
-                let stem = strip_ext_case_insensitive(file_name, ".m2ts").to_ascii_lowercase();
-                stream_sizes.insert(stem, *size);
+            let mut parts = rel_path.split('/');
+            if let (Some(bdmv), Some(stream), Some(file_name), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if bdmv.eq_ignore_ascii_case("BDMV")
+                    && stream.eq_ignore_ascii_case("STREAM")
+                    && Path::new(file_name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("m2ts"))
+                {
+                    let stem = strip_ext_case_insensitive(file_name, ".m2ts").to_ascii_lowercase();
+                    stream_sizes.insert(stem, *size);
+                }
             }
         }
+        let bdj_manifests = collect_udf_bdj_manifests(inner.volume_mut(), &udf_bdmv_dir);
         let index_bdmv = inner.read_optional_bdmv_file("index.bdmv").ok().flatten();
         let movie_object_bdmv = inner
             .read_optional_bdmv_file("MovieObject.bdmv")
@@ -297,24 +512,84 @@ impl UdfBdmvCatalog {
 
         Ok(Self {
             inner,
-            image_path: path.to_path_buf(),
+            image_path,
             disc_label,
             bdmt,
             stream_sizes,
             disc_files,
             index_bdmv,
             movie_object_bdmv,
+            bdj_manifests,
+            optical_drive_prepared: false,
         })
     }
 
-    /// Returns the UDF image path on disk.
+    /// Marks whether optical drive preparation has already been completed before
+    /// constructing this catalog.
+    #[must_use]
+    pub const fn with_optical_drive_prepared(mut self, prepared: bool) -> Self {
+        self.optical_drive_prepared = prepared;
+        self
+    }
+
+    /// Returns the UDF image or device path on disk.
     #[must_use]
     pub fn image_path(&self) -> &Path {
         &self.image_path
     }
+
+    /// Returns a shared reference to the underlying [`UdfBdmvSource`].
+    #[must_use]
+    pub const fn inner(&self) -> &UdfBdmvSource<R> {
+        &self.inner
+    }
+
+    /// Consumes this catalog and returns the underlying [`UdfBdmvSource`].
+    #[must_use]
+    pub fn into_inner(self) -> UdfBdmvSource<R> {
+        self.inner
+    }
 }
 
-impl BdmvSource for UdfBdmvCatalog {
+/// Opens a [`UdfBdmvCatalog`] backed by a [`ScsiOpticalTransport`] and
+/// [`RecoveringReader`] configured from `profile`.
+///
+/// The returned catalog marks `optical_drive_prepared = true` so
+/// [`rip_bdmv_source`] does not re-open the same drive for preparation while
+/// the optical transport holds its SCSI handle.
+pub fn open_optical_udf_catalog_with_transport<T: ScsiTransport>(
+    transport: T,
+    device: &str,
+    profile: ReadProfile,
+) -> Result<OpticalUdfBdmvCatalog<T>, EngineError> {
+    let optical = ScsiOpticalTransport::from_transport(transport, profile.command)
+        .map_err(|err| map_optical_open_error(device, &err))?;
+    open_optical_udf_catalog_from_optical_transport(optical, device, profile, None)
+}
+
+/// `cancel` lets a cancelled rip stop read retries, which can run for minutes.
+fn open_optical_udf_catalog_from_optical_transport<T: ScsiTransport>(
+    optical: ScsiOpticalTransport<T>,
+    device: &str,
+    profile: ReadProfile,
+    cancel: Option<&CancelToken>,
+) -> Result<OpticalUdfBdmvCatalog<T>, EngineError> {
+    let total_sectors = u64::from(optical.total_sectors());
+    let mut reader =
+        RecoveringReader::new(optical, NoopIntegrityVerifier, profile.recovery_config())
+            .with_startup_speed_reset()
+            .with_disc_sectors(total_sectors);
+    if let Some(cancel) = cancel {
+        reader = reader.with_cancel_flag(CancelFlag::from_arc(cancel.clone_atomic()));
+    }
+    let sector_reader = TransportSectorReader::new(reader, Some(total_sectors));
+    Ok(
+        UdfBdmvCatalog::open_with_reader(sector_reader, PathBuf::from(device), Some(profile))?
+            .with_optical_drive_prepared(true),
+    )
+}
+
+impl<R: SectorReader> BdmvSource for UdfBdmvCatalog<R> {
     fn read_mpls(&self, playlist_name: &str) -> Result<Vec<u8>, PipelineError> {
         self.inner.read_mpls(playlist_name)
     }
@@ -336,7 +611,7 @@ impl BdmvSource for UdfBdmvCatalog {
     }
 }
 
-impl BdmvCatalogSource for UdfBdmvCatalog {
+impl<R: SectorReader> BdmvCatalogSource for UdfBdmvCatalog<R> {
     fn supports_disc_key_context(&self) -> bool {
         true
     }
@@ -395,8 +670,30 @@ impl BdmvCatalogSource for UdfBdmvCatalog {
         self.movie_object_bdmv.clone()
     }
 
+    fn read_bdj_manifests(&self) -> Vec<(String, String)> {
+        self.bdj_manifests.clone()
+    }
+
     fn bdmt_metadata(&self) -> BdmtMetadata {
         self.bdmt.clone()
+    }
+
+    fn optical_drive_prepared(&self) -> bool {
+        self.optical_drive_prepared
+    }
+
+    fn supports_reread_hook(&self) -> bool {
+        true
+    }
+
+    fn stream_m2ts_with_reread(
+        &self,
+        clip_name: &str,
+        on_chunk: &mut ClipChunkSink<'_>,
+        on_reread: &mut ChunkRereadCallback<'_>,
+    ) -> Result<(), PipelineError> {
+        self.inner
+            .stream_m2ts_with_reread(clip_name, on_chunk, on_reread)
     }
 }
 
@@ -405,6 +702,7 @@ impl BdmvCatalogSource for UdfBdmvCatalog {
 pub struct DirBdmvCatalog {
     bdmv_root: PathBuf,
     inner: DirBdmvSource,
+    fallback_drive: Option<RipDrive>,
     disc_label: String,
     bdmt: BdmtMetadata,
 }
@@ -429,6 +727,7 @@ impl DirBdmvCatalog {
         Ok(Self {
             bdmv_root,
             inner,
+            fallback_drive: None,
             disc_label,
             bdmt,
         })
@@ -442,7 +741,9 @@ impl DirBdmvCatalog {
 
     fn read_optional_file(&self, candidates: &[&str]) -> Option<Vec<u8>> {
         for name in candidates {
-            let candidate = self.bdmv_root.join(name);
+            let Some(candidate) = resolve_child_entry(&self.bdmv_root, name, false) else {
+                continue;
+            };
             if let Ok(bytes) = fs::read(&candidate) {
                 return Some(bytes);
             }
@@ -474,6 +775,12 @@ impl BdmvSource for DirBdmvCatalog {
 }
 
 impl BdmvCatalogSource for DirBdmvCatalog {
+    fn mounted_drive_recovery(&self, cancel: &CancelToken) -> Option<DriveRecovery> {
+        self.fallback_drive
+            .clone()
+            .map(|drive| drive_recovery(drive, cancel.clone()))
+    }
+
     fn mounted_bdmv_root(&self) -> Option<&Path> {
         Some(self.bdmv_root())
     }
@@ -491,7 +798,8 @@ impl BdmvCatalogSource for DirBdmvCatalog {
     }
 
     fn list_playlists(&self) -> Result<Vec<String>, EngineError> {
-        let playlist_dir = self.bdmv_root.join("PLAYLIST");
+        let playlist_dir = resolve_child_entry(&self.bdmv_root, "PLAYLIST", true)
+            .unwrap_or_else(|| self.bdmv_root.join("PLAYLIST"));
         let entries = fs::read_dir(&playlist_dir).map_err(|err| {
             map_read_io_error(
                 &format!(
@@ -540,16 +848,10 @@ impl BdmvCatalogSource for DirBdmvCatalog {
 
     fn m2ts_size(&self, clip_name: &str) -> Option<u64> {
         let stem = strip_ext_case_insensitive(clip_name, ".m2ts");
-        let stream_dir = self.bdmv_root.join("STREAM");
-        for ext in [".m2ts", ".M2TS"] {
-            let path = stream_dir.join(format!("{stem}{ext}"));
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.is_file() {
-                    return Some(meta.len());
-                }
-            }
-        }
-        None
+        let stream_dir = resolve_child_entry(&self.bdmv_root, "STREAM", true)?;
+        let path = resolve_child_entry(&stream_dir, &format!("{stem}.m2ts"), false)?;
+        let meta = fs::metadata(&path).ok()?;
+        meta.is_file().then_some(meta.len())
     }
 
     fn disc_files(&self) -> Vec<(String, u64)> {
@@ -575,8 +877,7 @@ impl BdmvCatalogSource for DirBdmvCatalog {
     fn read_bdj_manifests(&self) -> Vec<(String, String)> {
         let mut manifests = Vec::new();
         for subdir in ["JAR", "BDJO", "META"] {
-            let root = self.bdmv_root.join(subdir);
-            if root.is_dir() {
+            if let Some(root) = resolve_child_entry(&self.bdmv_root, subdir, true) {
                 let prefix = format!("BDMV/{subdir}");
                 walk_bdj_manifests(&root, &prefix, 0, &mut manifests);
             }
@@ -910,13 +1211,21 @@ fn rip_title<S: BdmvCatalogSource>(
     if cancel.is_cancelled() || job_guard.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-    let rip_source = RipSource::open(source, &target.playlist, request, cancel, &job_guard)?;
-    maybe_prepare_optical_drive(
+    let open_source = || RipSource::open(source, &target.playlist, request, cancel, &job_guard);
+    #[cfg(target_os = "macos")]
+    let mut rip_source =
+        macos::open_mounted(source.mounted_bdmv_root(), request, cancel, open_source)?;
+    #[cfg(not(target_os = "macos"))]
+    let mut rip_source = open_source()?;
+    if let Some(recovery) = mounted_rip_recovery(
+        source,
         &request.device,
         rip_source.has_disc_context(),
         cancel,
         on_progress,
-    )?;
+    )? {
+        rip_source.set_drive_recovery(recovery);
+    }
     // Resolved before the staging file exists so a bad track choice leaves nothing behind.
     let retained_pids = retained_stream_pids(rip_source.playlist_bytes(), request)?;
     let total_stream_bytes = estimate_playlist_stream_bytes(
@@ -1014,61 +1323,112 @@ fn resolve_optical_device_for_rip(device: &str) -> Option<String> {
     {
         if trimmed.starts_with("/dev/") {
             return fs::canonicalize(trimmed)
-                .is_ok_and(|target| is_linux_sr_device_path(&target))
+                .is_ok_and(|target| is_linux_optical_device_node(&target))
                 .then(|| trimmed.to_owned());
         }
         linux_optical_device_for_mount_path(Path::new(trimmed))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Resolve before exclusive access unmounts the volume. Reopens must
+        // use the whole disk, and an image file must stay a file source.
+        if is_bdmv_directory(Path::new(trimmed)) {
+            return uvrip_scsi::optical_disk(trimmed).ok().flatten();
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
 }
 
-fn maybe_prepare_optical_drive(
+/// Selects the effective direct optical read profile for `LocalBdmvBackend::rip`.
+///
+/// Explicit `--read-profile` / `UVRIP_READ_PROFILE` always wins. Otherwise:
+/// - On macOS, unmounted optical devices and mounted protected (AACS) optical
+///   discs route automatically into `macos::rip` with `ReadProfile::STANDARD` so
+///   drive preparation runs before reads (matching Windows); unencrypted mounted
+///   BDMV directories stay on fast mounted reads without unmounting.
+/// - On Linux, unmounted optical devices (`/dev/srN` or any `/dev/sgN`) route
+///   automatically into `ReadProfile::STANDARD` so drive-init runs before reading
+///   UDF/streams and `RecoveringReader` is attached.
+fn default_optical_rip_profile(
+    target_os: &str,
+    path: &Path,
+    optical_device: Option<&str>,
+    explicit_profile: Option<ReadProfile>,
+    is_protected_mounted: impl FnOnce() -> Result<bool, EngineError>,
+) -> Result<Option<ReadProfile>, EngineError> {
+    if explicit_profile.is_some() {
+        return Ok(explicit_profile);
+    }
+    if optical_device.is_none() {
+        return Ok(None);
+    }
+    match target_os {
+        "macos" => {
+            if !is_bdmv_directory(path) || is_protected_mounted()? {
+                Ok(Some(ReadProfile::STANDARD))
+            } else {
+                Ok(None)
+            }
+        }
+        "linux" => {
+            if is_bdmv_directory(path) {
+                Ok(None)
+            } else {
+                Ok(Some(ReadProfile::STANDARD))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The optical drive a rip reads from, and whether the rip prepared it.
+#[derive(Debug, Clone)]
+struct RipDrive {
+    device: String,
+    prepared: bool,
+}
+
+fn mounted_rip_recovery(
+    source: &impl BdmvCatalogSource,
     device: &str,
     has_disc_context: bool,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
-) -> Result<(), EngineError> {
+) -> Result<Option<DriveRecovery>, EngineError> {
+    if !has_disc_context || source.optical_drive_prepared() {
+        return Ok(None);
+    }
+    if let Some(recovery) = source.mounted_drive_recovery(cancel) {
+        return Ok(Some(recovery));
+    }
+    // An exclusive Mac session would unmount the filesystem being read.
+    // Direct reads perform setup before opening the SCSI sector reader.
+    if cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    let drive = maybe_prepare_optical_drive_at(device, true, 0.005, cancel, on_progress)?;
+    Ok(drive.map(|drive| drive_recovery(drive, cancel.clone())))
+}
+
+fn maybe_prepare_optical_drive_at(
+    device: &str,
+    has_disc_context: bool,
+    progress_fraction: f64,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
+) -> Result<Option<RipDrive>, EngineError> {
     if !has_disc_context {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(optical_device) = resolve_optical_device_for_rip(device) {
-        on_progress(ProgressFrame::new(0.005, "Preparing optical drive"))?;
-        let started = Instant::now();
-        let outcome = crate::drive_commands::prepare_optical_drive_for_rip(&optical_device, cancel);
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        match &outcome {
-            Ok(true) => event!(
-                Level::Info,
-                "drive_prepared",
-                format!("Prepared {optical_device} for protected reads"),
-                device = optical_device.as_str(),
-                elapsed_ms = elapsed_ms,
-            ),
-            // Reads go ahead with the drive in whatever state it was already in.
-            Ok(false) => event!(
-                Level::Warn,
-                "drive_prepare_skipped",
-                format!(
-                    "{optical_device} was not prepared: no matching drive profile, or \
-                     direct drive access is unavailable"
-                ),
-                device = optical_device.as_str(),
-                elapsed_ms = elapsed_ms,
-            ),
-            Err(EngineError::Cancelled) => {}
-            Err(error) => event!(
-                Level::Error,
-                "drive_prepare_failed",
-                format!("Preparing {optical_device} failed: {error}"),
-                device = optical_device.as_str(),
-                code = error.error_code(),
-                elapsed_ms = elapsed_ms,
-            ),
-        }
-        outcome?;
+        prepare_with_progress(&optical_device, progress_fraction, on_progress, || {
+            crate::drive_commands::prepare_optical_drive_for_rip(&optical_device, cancel)
+        })
+        .map(Some)
     } else {
         event!(
             Level::Debug,
@@ -1076,8 +1436,263 @@ fn maybe_prepare_optical_drive(
             "The source is not an optical device path, so no drive preparation ran",
             device = device,
         );
+        Ok(None)
     }
-    Ok(())
+}
+
+fn prepare_with_progress(
+    optical_device: &str,
+    progress_fraction: f64,
+    on_progress: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
+    prepare: impl FnOnce() -> Result<bool, EngineError>,
+) -> Result<RipDrive, EngineError> {
+    on_progress(ProgressFrame::new(
+        progress_fraction,
+        "Preparing optical drive",
+    ))?;
+    let started = Instant::now();
+    let outcome = prepare();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match &outcome {
+        Ok(true) => event!(
+            Level::Info,
+            "drive_prepared",
+            format!("Prepared {optical_device} for protected reads"),
+            device = optical_device,
+            elapsed_ms = elapsed_ms,
+        ),
+        // Reads go ahead with the drive in whatever state it was already in.
+        Ok(false) => event!(
+            Level::Warn,
+            "drive_prepare_skipped",
+            format!(
+                "{optical_device} was not prepared: no matching drive profile, or \
+                     direct drive access is unavailable"
+            ),
+            device = optical_device,
+            elapsed_ms = elapsed_ms,
+        ),
+        Err(EngineError::Cancelled) => {}
+        Err(error) => event!(
+            Level::Error,
+            "drive_prepare_failed",
+            format!("Preparing {optical_device} failed: {error}"),
+            device = optical_device,
+            code = error.error_code(),
+            elapsed_ms = elapsed_ms,
+        ),
+    }
+    let prepared = outcome?;
+    Ok(RipDrive {
+        device: optical_device.to_owned(),
+        prepared,
+    })
+}
+
+/// Verify a host's saved selection and report whether this disc needs setup.
+fn checked_disc_context(
+    source: &impl BdmvCatalogSource,
+    request: &RipRequest,
+    cancel: &CancelToken,
+) -> Result<bool, EngineError> {
+    let context = source.open_disc_key_context()?;
+    if let Some(name) = request.playlist.as_deref() {
+        let bytes = read_selected_playlist(source, request, name, cancel)?;
+        let current = selection_id(name, &bytes, context.as_ref());
+        if request.expected_selection.as_ref() != Some(&current) {
+            return Err(key_error(crate::rip_source::STALE_SELECTION));
+        }
+    }
+    Ok(context.is_some())
+}
+
+/// A drive can return with the same model and capacity but a different disc.
+/// Use a fresh UDF view so no cached playlist survives the interruption.
+fn verify_reconnected_disc<T: ScsiTransport>(
+    probe: ScsiOpticalTransport<T>,
+    device: &str,
+    request: &RipRequest,
+    cancel: &CancelToken,
+) -> Result<(), EngineError> {
+    let sectors = u64::from(probe.total_sectors());
+    let config = RecoveryConfig {
+        max_retries: 0,
+        max_resets: 0,
+        ..RecoveryConfig::default()
+    };
+    let reader = RecoveringReader::new(probe, NoopIntegrityVerifier, config)
+        .with_cancel_flag(CancelFlag::from_arc(cancel.clone_atomic()));
+    let catalog = UdfBdmvCatalog::open_with_reader(
+        TransportSectorReader::new(reader, Some(sectors)),
+        device,
+        None,
+    )?;
+    checked_disc_context(&catalog, request, cancel).map(|_| ())
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn with_optical_recovery<T: ScsiTransport + 'static>(
+    optical: ScsiOpticalTransport<T>,
+    device: &str,
+    drive: Option<RipDrive>,
+    request: &RipRequest,
+    cancel: &CancelToken,
+) -> ScsiOpticalTransport<T> {
+    let original = (optical.inquiry_identity(), optical.total_sectors());
+    let command = optical.command();
+    let device = device.to_owned();
+    let cancel = cancel.clone();
+    let request = request.clone();
+    let recovery = drive.map(|drive| drive_recovery(drive, cancel.clone()));
+    optical.with_before_reopen(move || {
+        recover_optical_session(
+            &device,
+            &cancel,
+            original,
+            || recovery.as_ref().map_or(Ok(()), |restore| restore()),
+            || {
+                let probe = ScsiOpticalTransport::open(&device, command)?;
+                let current = (probe.inquiry_identity(), probe.total_sectors());
+                if current == original && request.playlist.is_some() {
+                    verify_reconnected_disc(probe, &device, &request, &cancel)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                }
+                Ok(current)
+            },
+            Duration::from_secs(120),
+            Duration::from_secs(2),
+        )
+    })
+}
+
+/// Poll readiness with the old handle released. Drop the probe before setup
+/// and never retry a setup operation that has already started.
+#[cfg(any(not(target_os = "macos"), test))]
+fn recover_optical_session(
+    device: &str,
+    cancel: &CancelToken,
+    original: ([u8; 28], u32),
+    recover: impl FnOnce() -> io::Result<()>,
+    mut probe: impl FnMut() -> io::Result<([u8; 28], u32)>,
+    window: Duration,
+    interval: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let mut waiting = false;
+    let check_wait = || {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "drive wait cancelled",
+            ));
+        }
+        if started.elapsed() >= window {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{device} did not return in time"),
+            ));
+        }
+        Ok(())
+    };
+    loop {
+        check_wait()?;
+        let result = probe();
+        check_wait()?;
+        match result {
+            Ok(current) if current != original => {
+                return Err(io::Error::other(format!(
+                    "Drive identity or disc capacity changed on {device}"
+                )));
+            }
+            Ok(_) => return recover(),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Err(err)
+            }
+            Err(err) if !waiting => {
+                waiting = true;
+                event!(
+                    Level::Warn,
+                    "drive_lost",
+                    format!(
+                        "Waiting up to {} seconds for {device} to answer again ({err})",
+                        window.as_secs()
+                    ),
+                    device = device,
+                );
+            }
+            Err(_) => {}
+        }
+        let wake = Instant::now() + interval.min(window.saturating_sub(started.elapsed()));
+        while Instant::now() < wake {
+            check_wait()?;
+            std::thread::sleep(
+                wake.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(25)),
+            );
+        }
+    }
+}
+
+/// Lets clip reads wait for a drive that stopped answering mid-rip. A reset can
+/// clear what preparing the drive set up, so a drive the rip prepared is prepared
+/// again before reads go on.
+fn drive_recovery(drive: RipDrive, cancel: CancelToken) -> DriveRecovery {
+    drive_recovery_with(
+        drive,
+        cancel,
+        crate::drive_commands::prepare_optical_drive_for_rip,
+    )
+}
+
+fn drive_recovery_with(
+    drive: RipDrive,
+    cancel: CancelToken,
+    prepare: impl Fn(&str, &CancelToken) -> Result<bool, EngineError> + Send + Sync + 'static,
+) -> DriveRecovery {
+    // The clip reader and a reread can both find the drive gone at once.
+    let preparing = Mutex::new(());
+    Arc::new(move || {
+        if !drive.prepared {
+            return Ok(());
+        }
+        let _one_at_a_time = preparing.lock().unwrap_or_else(PoisonError::into_inner);
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "drive wait cancelled",
+            ));
+        }
+        let started = Instant::now();
+        match prepare(&drive.device, &cancel) {
+            Ok(true) => {
+                event!(
+                    Level::Info,
+                    "drive_reprepared",
+                    format!("Prepared {} again for protected reads", drive.device),
+                    device = drive.device.as_str(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                );
+                Ok(())
+            }
+            Ok(false) => Err(io::Error::other(format!(
+                "{} is not answering yet",
+                drive.device
+            ))),
+            // An unsuccessful setup may already have changed the drive. Never
+            // replay it just because the polling interval elapsed.
+            Err(error) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("preparing {} again failed: {error}", drive.device),
+            )),
+        }
+    })
 }
 
 const PROGRESS_TIME_CADENCE: Duration = Duration::from_millis(500);
@@ -1391,6 +2006,10 @@ fn mux_rip_playlist<S: BdmvCatalogSource>(
         return Err(error.into());
     }
     if let Err(error) = &result {
+        // A cancelled optical retry reaches the pipeline through the UDF I/O path.
+        if matches!(error, PipelineError::Io { .. }) && source.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
         if !matches!(error, PipelineError::Cancelled) {
             // The mapped engine error keeps only a code and a short message.
             event!(
@@ -1648,6 +2267,219 @@ impl LocalBdmvBackend {
     pub const fn coordinator(&self) -> &RipCoordinator {
         &self.coordinator
     }
+
+    fn rip_optical_with_profile(
+        &self,
+        resolved_path: &Path,
+        optical_device: &str,
+        profile: ReadProfile,
+        request: &RipRequest,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
+    ) -> Result<PathBuf, EngineError> {
+        #[cfg(target_os = "macos")]
+        {
+            macos::rip(
+                &self.coordinator,
+                resolved_path,
+                optical_device,
+                profile,
+                request,
+                cancel,
+                on_progress,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.rip_optical_with_profile_using(
+            resolved_path,
+            optical_device,
+            profile,
+            request,
+            cancel,
+            on_progress,
+            ScsiOpticalTransport::open,
+        )
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    #[allow(clippy::too_many_arguments)]
+    fn rip_optical_with_profile_using<T, F>(
+        &self,
+        resolved_path: &Path,
+        optical_device: &str,
+        profile: ReadProfile,
+        request: &RipRequest,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
+        mut open_optical: F,
+    ) -> Result<PathBuf, EngineError>
+    where
+        T: ScsiTransport + 'static,
+        F: FnMut(&str, ReadCommand) -> io::Result<ScsiOpticalTransport<T>>,
+    {
+        let drive_key = canonical_drive_key(Path::new(optical_device));
+        if is_bdmv_directory(resolved_path) {
+            let mut dir_catalog = DirBdmvCatalog::open(resolved_path)?;
+            // Reject stale selections before setup. RipSource checks the actual
+            // source again under the lease.
+            let has_disc_context = checked_disc_context(&dir_catalog, request, cancel)?;
+            let drive = maybe_prepare_optical_drive_at(
+                optical_device,
+                has_disc_context,
+                0.0,
+                cancel,
+                on_progress,
+            )?;
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            let optical = match open_optical(optical_device, profile.command) {
+                Ok(optical) => optical,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    dir_catalog.fallback_drive = drive;
+                    let dir_drive_key = canonical_drive_key(dir_catalog.bdmv_root());
+                    return rip_bdmv_source(
+                        &dir_catalog,
+                        dir_drive_key,
+                        request,
+                        &self.coordinator,
+                        cancel,
+                        on_progress,
+                    );
+                }
+                Err(err) => return Err(map_optical_open_error(optical_device, &err)),
+            };
+            let optical = with_optical_recovery(optical, optical_device, drive, request, cancel);
+            let catalog = open_optical_udf_catalog_from_optical_transport(
+                optical,
+                optical_device,
+                profile,
+                Some(cancel),
+            )?;
+            return rip_bdmv_source(
+                &catalog,
+                drive_key,
+                request,
+                &self.coordinator,
+                cancel,
+                on_progress,
+            );
+        }
+
+        let initial_optical = open_optical(optical_device, profile.command)
+            .map_err(|err| map_optical_open_error(optical_device, &err))?;
+        let initial = open_optical_udf_catalog_from_optical_transport(
+            with_optical_recovery(initial_optical, optical_device, None, request, cancel),
+            optical_device,
+            profile,
+            Some(cancel),
+        )?;
+        let has_disc_context = checked_disc_context(&initial, request, cancel)?;
+        let catalog = if has_disc_context {
+            // Release the OpticalRead handle and session reservation before
+            // prepare_optical_drive_for_rip opens the same drive in ReadWrite mode.
+            drop(initial);
+            let drive =
+                maybe_prepare_optical_drive_at(optical_device, true, 0.0, cancel, on_progress)?;
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            let reopened = open_optical(optical_device, profile.command)
+                .map_err(|err| map_optical_open_error(optical_device, &err))?;
+            let reopened = with_optical_recovery(reopened, optical_device, drive, request, cancel);
+            open_optical_udf_catalog_from_optical_transport(
+                reopened,
+                optical_device,
+                profile,
+                Some(cancel),
+            )?
+        } else {
+            initial
+        };
+        rip_bdmv_source(
+            &catalog,
+            drive_key,
+            request,
+            &self.coordinator,
+            cancel,
+            on_progress,
+        )
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn should_fallback_macos_udf_scan_to_scsi(path: &Path, err: &UdfError) -> bool {
+    is_optical_device_path(&path.to_string_lossy())
+        && matches!(
+            err,
+            UdfError::Io { source, .. }
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                )
+        )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn open_scsi_udf_catalog_for_scan(
+    device: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<OpticalUdfBdmvCatalog<uvrip_scsi::NativeScsiDevice>, EngineError> {
+    let profile = ReadProfile::STANDARD;
+    #[cfg(target_os = "macos")]
+    let optical = {
+        let fallback_cancel = CancelToken::new();
+        let cancel_ref = cancel.unwrap_or(&fallback_cancel);
+        let mut native =
+            uvrip_scsi::NativeScsiDevice::open(device, uvrip_scsi::AccessMode::OpticalRead)
+                .map_err(|err| map_optical_open_error(device, &err))?;
+        let limits = native.adapter_limits();
+        macos::wait_ready(&mut native, cancel_ref, device, true)?;
+        ScsiOpticalTransport::from_transport(native, profile.command)
+            .map_err(|err| map_optical_open_error(device, &err))?
+            .with_adapter_limits(limits)
+    };
+    #[cfg(target_os = "linux")]
+    let optical = ScsiOpticalTransport::open(device, profile.command)
+        .map_err(|err| map_optical_open_error(device, &err))?;
+    open_optical_udf_catalog_from_optical_transport(optical, device, profile, cancel)
+}
+
+pub(crate) fn open_udf_reader_for_path(path: &Path) -> Result<FileSectorReader, UdfError> {
+    open_udf_reader(path)
+}
+
+pub(crate) fn map_udf_open_error_for_path(path: &Path, err: &UdfError) -> EngineError {
+    map_udf_open_error(path, err)
+}
+
+fn compatibility_for_udf_catalog<R: SectorReader>(
+    catalog: &UdfBdmvCatalog<R>,
+) -> Result<CompatibilityInfo, EngineError> {
+    catalog.list_playlists()?;
+    Ok(CompatibilityInfo {
+        manufacturer: "LOCAL".to_string(),
+        product: "Unencrypted UDF Optical Image".to_string(),
+        revision: env!("CARGO_PKG_VERSION").to_string(),
+        platform: std::env::consts::OS.to_string(),
+        firmware_version: "N/A".to_string(),
+        firmware_type: "UDF 2.50/2.60".to_string(),
+        firmware_support: "Yes".to_string(),
+        drive_init_status: "Not required".to_string(),
+        drive_init_mode: "Direct UDF image reader".to_string(),
+        bd_raw_data_read: true,
+        status: "ready".to_string(),
+        message: format!(
+            "Ready to read unencrypted UDF volume '{}' at {}",
+            catalog.disc_label(),
+            catalog.image_path().display()
+        ),
+    })
 }
 
 impl EngineBackend for LocalBdmvBackend {
@@ -1679,10 +2511,37 @@ impl EngineBackend for LocalBdmvBackend {
         let path = resolve_local_source_path(device);
         if is_bdmv_directory(&path) {
             let catalog = DirBdmvCatalog::open(&path)?;
-            scan_bound_source(&catalog, cancel, on_progress)
-        } else {
-            let catalog = UdfBdmvCatalog::open(&path)?;
-            scan_bound_source(&catalog, cancel, on_progress)
+            return scan_bound_source(&catalog, cancel, on_progress);
+        }
+        #[cfg(target_os = "linux")]
+        if is_linux_sg_device_path(&path) {
+            let catalog = open_scsi_udf_catalog_for_scan(device.trim(), Some(cancel))?;
+            return scan_bound_source(&catalog, cancel, on_progress);
+        }
+        #[cfg(target_os = "macos")]
+        if is_macos_ioreg_selector(&path.to_string_lossy()) {
+            let scsi_target = path.to_string_lossy();
+            let catalog = open_scsi_udf_catalog_for_scan(&scsi_target, Some(cancel))?;
+            return scan_bound_source(&catalog, cancel, on_progress);
+        }
+        if path.is_dir() {
+            return Err(EngineError::NoDisc(format!(
+                "no unencrypted BDMV directory found at {}",
+                path.display()
+            )));
+        }
+        match open_udf_reader(&path) {
+            Ok(reader) => {
+                let catalog = UdfBdmvCatalog::open_with_reader(reader, &path, None)?;
+                scan_bound_source(&catalog, cancel, on_progress)
+            }
+            #[cfg(target_os = "macos")]
+            Err(err) if should_fallback_macos_udf_scan_to_scsi(&path, &err) => {
+                let scsi_target = path.to_string_lossy();
+                let catalog = open_scsi_udf_catalog_for_scan(&scsi_target, Some(cancel))?;
+                scan_bound_source(&catalog, cancel, on_progress)
+            }
+            Err(err) => Err(map_udf_open_error(&path, &err)),
         }
     }
 
@@ -1696,6 +2555,30 @@ impl EngineBackend for LocalBdmvBackend {
             return Err(EngineError::Cancelled);
         }
         let path = resolve_local_source_path(&request.device);
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            let optical_device = resolve_optical_device_for_rip(&request.device);
+            let effective_profile = default_optical_rip_profile(
+                std::env::consts::OS,
+                &path,
+                optical_device.as_deref(),
+                request.read_profile,
+                || {
+                    DirBdmvCatalog::open(&path)?
+                        .open_disc_key_context()
+                        .map(|ctx| ctx.is_some())
+                },
+            )?;
+            if let (Some(profile), Some(optical_device)) = (effective_profile, optical_device) {
+                return self.rip_optical_with_profile(
+                    &path,
+                    &optical_device,
+                    profile,
+                    request,
+                    cancel,
+                    on_progress,
+                );
+            }
+        }
         if is_bdmv_directory(&path) {
             let catalog = DirBdmvCatalog::open(&path)?;
             let drive_key = canonical_drive_key(catalog.bdmv_root());
@@ -1708,7 +2591,7 @@ impl EngineBackend for LocalBdmvBackend {
                 on_progress,
             )
         } else {
-            let catalog = UdfBdmvCatalog::open(&path)?;
+            let catalog = UdfBdmvCatalog::open_with_profile(&path, request.read_profile)?;
             let drive_key = canonical_drive_key(catalog.image_path());
             rip_bdmv_source(
                 &catalog,
@@ -1725,7 +2608,7 @@ impl EngineBackend for LocalBdmvBackend {
         let path = resolve_local_source_path(device);
         if is_bdmv_directory(&path) {
             let catalog = DirBdmvCatalog::open(&path)?;
-            Ok(CompatibilityInfo {
+            return Ok(CompatibilityInfo {
                 manufacturer: "LOCAL".to_string(),
                 product: "Unencrypted BDMV Directory".to_string(),
                 revision: env!("CARGO_PKG_VERSION").to_string(),
@@ -1742,28 +2625,37 @@ impl EngineBackend for LocalBdmvBackend {
                     catalog.disc_label(),
                     catalog.bdmv_root().display()
                 ),
-            })
-        } else {
-            let catalog = UdfBdmvCatalog::open(&path)?;
-            catalog.list_playlists()?;
-            Ok(CompatibilityInfo {
-                manufacturer: "LOCAL".to_string(),
-                product: "Unencrypted UDF Optical Image".to_string(),
-                revision: env!("CARGO_PKG_VERSION").to_string(),
-                platform: std::env::consts::OS.to_string(),
-                firmware_version: "N/A".to_string(),
-                firmware_type: "UDF 2.50/2.60".to_string(),
-                firmware_support: "Yes".to_string(),
-                drive_init_status: "Not required".to_string(),
-                drive_init_mode: "Direct UDF image reader".to_string(),
-                bd_raw_data_read: true,
-                status: "ready".to_string(),
-                message: format!(
-                    "Ready to read unencrypted UDF volume '{}' at {}",
-                    catalog.disc_label(),
-                    catalog.image_path().display()
-                ),
-            })
+            });
+        }
+        #[cfg(target_os = "linux")]
+        if is_linux_sg_device_path(&path) {
+            let catalog = open_scsi_udf_catalog_for_scan(device.trim(), None)?;
+            return compatibility_for_udf_catalog(&catalog);
+        }
+        #[cfg(target_os = "macos")]
+        if is_macos_ioreg_selector(&path.to_string_lossy()) {
+            let scsi_target = path.to_string_lossy();
+            let catalog = open_scsi_udf_catalog_for_scan(&scsi_target, None)?;
+            return compatibility_for_udf_catalog(&catalog);
+        }
+        if path.is_dir() {
+            return Err(EngineError::NoDisc(format!(
+                "no unencrypted BDMV directory found at {}",
+                path.display()
+            )));
+        }
+        match open_udf_reader(&path) {
+            Ok(reader) => {
+                let catalog = UdfBdmvCatalog::open_with_reader(reader, &path, None)?;
+                compatibility_for_udf_catalog(&catalog)
+            }
+            #[cfg(target_os = "macos")]
+            Err(err) if should_fallback_macos_udf_scan_to_scsi(&path, &err) => {
+                let scsi_target = path.to_string_lossy();
+                let catalog = open_scsi_udf_catalog_for_scan(&scsi_target, None)?;
+                compatibility_for_udf_catalog(&catalog)
+            }
+            Err(err) => Err(map_udf_open_error(&path, &err)),
         }
     }
 }
@@ -1849,6 +2741,53 @@ impl EngineBackend for HybridBackend {
     }
 }
 
+fn read_selected_playlist(
+    source: &impl BdmvCatalogSource,
+    request: &RipRequest,
+    name: &str,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, EngineError> {
+    if !crate::args::is_playlist_name(name) || request.expected_selection.is_none() {
+        return Err(EngineError::InvalidArguments(
+            "A scanned playlist requires a five-digit .mpls filename and selection ID".into(),
+        ));
+    }
+    let stale = || key_error(crate::rip_source::STALE_SELECTION);
+    // Directory scans exclude symlinks and special files. Apply the same
+    // rule when opening a single file without a directory listing, while
+    // resolving PLAYLIST and `.mpls` case-insensitively on Unix/case-sensitive FS.
+    if let Some(root) = source.mounted_bdmv_root() {
+        let Some(playlist_dir) = resolve_child_entry(root, "PLAYLIST", true) else {
+            return match fs::symlink_metadata(root.join("PLAYLIST")) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    Err(map_read_io_error("failed to inspect playlist", &err))
+                }
+                _ => Err(stale()),
+            };
+        };
+        let exact = playlist_dir.join(name);
+        match fs::symlink_metadata(&exact) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(stale()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if resolve_child_entry(&playlist_dir, name, false).is_none() {
+                    return Err(stale());
+                }
+            }
+            Err(err) => return Err(map_read_io_error("failed to inspect playlist", &err)),
+        }
+    }
+    let read = source.read_mpls(name);
+    if cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    read.map_err(|err| match err {
+        PipelineError::MissingResource(_) => stale(),
+        PipelineError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound => stale(),
+        other => map_pipeline_error(other),
+    })
+}
+
 fn select_rip_title<S: BdmvCatalogSource>(
     source: &S,
     request: &RipRequest,
@@ -1857,34 +2796,8 @@ fn select_rip_title<S: BdmvCatalogSource>(
     // The title number comes from the scan. Only the playlist name locates
     // the file. RipSource checks the selection ID again under the drive lease.
     if let Some(name) = request.playlist.as_deref() {
-        if !crate::args::is_playlist_name(name) || request.expected_selection.is_none() {
-            return Err(EngineError::InvalidArguments(
-                "A scanned playlist requires a five-digit .mpls filename and selection ID".into(),
-            ));
-        }
+        let bytes = read_selected_playlist(source, request, name, cancel)?;
         let stale = || key_error(crate::rip_source::STALE_SELECTION);
-        // Directory scans exclude symlinks and special files. Apply the same
-        // rule when opening a single file without a directory listing.
-        if let Some(root) = source.mounted_bdmv_root() {
-            let path = root.join("PLAYLIST").join(name);
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => {}
-                Ok(_) => return Err(stale()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(stale()),
-                Err(err) => return Err(map_read_io_error("failed to inspect playlist", &err)),
-            }
-        }
-        let read = source.read_mpls(name);
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let bytes = read.map_err(|err| match err {
-            PipelineError::MissingResource(_) => stale(),
-            PipelineError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound => {
-                stale()
-            }
-            other => map_pipeline_error(other),
-        })?;
         let parsed = parse_mpls(&bytes).map_err(|_| stale())?;
         if parsed.play_items.is_empty() {
             return Err(stale());
@@ -2087,11 +3000,39 @@ fn estimate_playlist_scratch_bytes<S: BdmvCatalogSource>(
 }
 
 fn canonical_drive_key(path: &Path) -> DriveKey {
-    let canonical = fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
-    DriveKey::GenericPath(canonical)
+    if let Some(registry_id) = path.to_str().and_then(parse_macos_ioreg_selector) {
+        return DriveKey::MacOsRegistry { registry_id };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(registry_id) = path.to_str().and_then(uvrip_scsi::optical_registry_id) {
+            return DriveKey::MacOsRegistry { registry_id };
+        }
+        let canonical = fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        if let Some(registry_id) = uvrip_scsi::optical_registry_id(&canonical) {
+            return DriveKey::MacOsRegistry { registry_id };
+        }
+        if is_optical_device_path(&path.to_string_lossy()) || is_optical_device_path(&canonical) {
+            if let Some(key) = uvrip_transport::resolve_platform_drive_key(path) {
+                return key;
+            }
+        }
+        DriveKey::GenericPath(canonical)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(key) = uvrip_transport::resolve_platform_drive_key(path) {
+            return key;
+        }
+        let canonical = fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        DriveKey::GenericPath(canonical)
+    }
 }
 
 fn infer_disc_label(bdmv_root: &Path) -> String {
@@ -2122,17 +3063,14 @@ pub fn discover_local_optical_drives() -> Vec<DriveInfo> {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = list_optical_drives;
         discover_linux_optical_drives()
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = list_optical_drives;
         discover_macos_optical_drives()
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = list_optical_drives;
         Vec::new()
     }
 }
@@ -2201,55 +3139,62 @@ fn discover_windows_optical_drives() -> Vec<DriveInfo> {
 
 #[cfg(target_os = "linux")]
 fn discover_linux_optical_drives() -> Vec<DriveInfo> {
+    linux_drive_list(list_optical_drives(), &linux_mount_map())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_drive_list(
+    hardware: Vec<uvrip_scsi::OpticalDriveInfo>,
+    mounts: &[(String, PathBuf)],
+) -> Vec<DriveInfo> {
     let mut drives = Vec::new();
-    let mounts = linux_mount_map();
-    let Ok(entries) = fs::read_dir("/sys/block") else {
-        return drives;
-    };
-    let mut sr_names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| parse_linux_sr_index(name).is_some())
-        .filter(|name| Path::new("/dev").join(name).exists())
-        .collect();
-    sort_linux_sr_names(&mut sr_names);
-    for (idx, sr) in sr_names.into_iter().enumerate() {
+    for (idx, hw) in hardware.into_iter().enumerate() {
         let disc_index = u32::try_from(idx).unwrap_or(u32::MAX);
-        let device = format!("/dev/{sr}");
-        let sys_dev = Path::new("/sys/block").join(&sr).join("device");
-        let vendor = fs::read_to_string(sys_dev.join("vendor"))
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let model = fs::read_to_string(sys_dev.join("model"))
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let name = match (vendor.is_empty(), model.is_empty()) {
-            (false, false) => format!("{vendor} {model}"),
-            (false, true) => vendor,
-            (true, false) => model,
-            (true, true) => format!("Optical Drive ({device})"),
+        if !hw.responsive {
+            let name = format!("Optical Drive ({})", hw.device);
+            drives.push(DriveInfo {
+                id: drive_id(disc_index, &name, &hw.device),
+                disc_index,
+                name,
+                device: hw.device,
+                disc_name: String::new(),
+                state: "unresponsive".to_string(),
+                status_text:
+                    "Drive is not responding. Unplug its USB and power, then reconnect it."
+                        .to_string(),
+            });
+            continue;
+        }
+        let vendor = hw.vendor.trim();
+        let product = hw.product.trim();
+        let name = match (vendor.is_empty(), product.is_empty()) {
+            (false, false) => format!("{vendor} {product}"),
+            (false, true) => vendor.to_owned(),
+            (true, false) => product.to_owned(),
+            (true, true) => format!("Optical Drive ({})", hw.device),
         };
-        let mount = mounts.get(&device);
+        let mount = linux_mountpoint_for_device_in_mounts(&hw.device, mounts);
         let disc_name = mount
+            .as_deref()
             .and_then(|mp| {
-                resolve_bdmv_root(mp)
-                    .and_then(|root| read_bdmt_from_dir(&root).disc_name)
-                    .or_else(|| {
-                        mp.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
+                resolve_bdmv_root(mp).and_then(|root| read_bdmt_from_dir(&root).disc_name)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let label = hw.volume_label.trim();
+                (!label.is_empty()).then(|| label.to_owned())
+            })
+            .or_else(|| {
+                mount.as_deref().and_then(|mp| {
+                    mp.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
             })
             .unwrap_or_default();
-        let has_media = mount.is_some()
-            || fs::read_to_string(Path::new("/sys/block").join(&sr).join("size"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .is_some_and(|sectors| sectors > 0);
+        let has_media = hw.has_media || mount.is_some() || !disc_name.is_empty();
         let state = if has_media { "ready" } else { "empty" }.to_string();
         let status_text = if !disc_name.is_empty() {
             format!("Disc ready: {disc_name}")
@@ -2258,12 +3203,12 @@ fn discover_linux_optical_drives() -> Vec<DriveInfo> {
         } else {
             "No disc inserted".to_string()
         };
-        let id = drive_id(disc_index, &name, &device);
+        let id = drive_id(disc_index, &name, &hw.device);
         drives.push(DriveInfo {
             id,
             disc_index,
             name,
-            device,
+            device: hw.device,
             disc_name,
             state,
             status_text,
@@ -2272,71 +3217,190 @@ fn discover_linux_optical_drives() -> Vec<DriveInfo> {
     drives
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_candidate_local_disk_mount(mount_path: &Path, mnt_from: &str) -> bool {
+    mnt_from.starts_with("/dev/disk")
+        && mount_path != Path::new("/")
+        && !mount_path.starts_with("/System")
+        && !mount_path.starts_with("/private/var/vm")
+}
+
 #[cfg(target_os = "macos")]
 fn discover_macos_optical_drives() -> Vec<DriveInfo> {
+    let mut mounts = Vec::new();
+    for (path, mnt_from) in uvrip_transport::list_macos_mounts() {
+        if !is_macos_candidate_local_disk_mount(&path, &mnt_from) {
+            continue;
+        }
+        if is_bdmv_directory(&path) {
+            let disk = path
+                .to_str()
+                .and_then(|p| uvrip_scsi::optical_disk(p).ok().flatten());
+            mounts.push((path, disk));
+        }
+    }
+    macos_drive_list(uvrip_scsi::optical_services(), mounts)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_drive_list(
+    services: Vec<(u64, uvrip_scsi::OpticalDriveInfo)>,
+    mut mounts: Vec<(PathBuf, Option<String>)>,
+) -> Vec<DriveInfo> {
+    mounts.sort_by(|a, b| a.0.cmp(&b.0));
     let mut drives = Vec::new();
-    let Ok(entries) = fs::read_dir("/Volumes") else {
-        return drives;
-    };
-    let mut vols: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| is_bdmv_directory(p))
-        .collect();
-    vols.sort();
-    for (idx, vol) in vols.into_iter().enumerate() {
-        let disc_index = u32::try_from(idx).unwrap_or(u32::MAX);
-        let device = vol.to_string_lossy().into_owned();
-        let disc_name = resolve_bdmv_root(&vol)
-            .and_then(|root| read_bdmt_from_dir(&root).disc_name)
-            .or_else(|| {
-                vol.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "Optical Volume".to_string());
-        let name = format!("Mounted Optical Volume ({disc_name})");
-        let id = drive_id(disc_index, &name, &device);
+    let mut listed = HashSet::new();
+    for (registry, hw) in services {
+        let mount = mounts
+            .iter()
+            .find(|(_, disk)| disk.as_ref() == Some(&hw.device))
+            .map(|(path, _)| path);
+        listed.insert(hw.device.clone());
+        let disc_index = u32::try_from(drives.len()).unwrap_or(u32::MAX);
+        if !hw.responsive {
+            let name = format!("Optical Drive ({})", hw.device);
+            drives.push(DriveInfo {
+                id: drive_id(disc_index, &name, &format!("ioreg:{registry:016x}")),
+                disc_index,
+                name,
+                device: hw.device,
+                disc_name: String::new(),
+                state: "unresponsive".into(),
+                status_text:
+                    "Drive is not responding. Unplug its USB and power, then reconnect it.".into(),
+            });
+            continue;
+        }
+        let name_parts: Vec<&str> = [hw.vendor.trim(), hw.product.trim(), hw.revision.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect();
+        let name = if name_parts.is_empty() {
+            format!("Optical Drive ({})", hw.device)
+        } else {
+            name_parts.join(" ")
+        };
+        let disc_name = mount.map_or_else(String::new, |path| macos_volume_name(path));
+        let (state, status_text) = if mount.is_some() {
+            ("ready", format!("Disc ready: {disc_name}"))
+        } else if hw.has_media {
+            (
+                "loaded",
+                "Optical media present without a mounted BDMV directory".into(),
+            )
+        } else {
+            ("empty", "No optical media detected".into())
+        };
         drives.push(DriveInfo {
-            id,
+            id: drive_id(disc_index, &name, &format!("ioreg:{registry:016x}")),
+            disc_index,
+            name,
+            device: hw.device,
+            disc_name,
+            state: state.into(),
+            status_text,
+        });
+    }
+    // Preserve mounted images and BDMV volumes when registry access is unavailable.
+    for (path, disk) in mounts {
+        if disk.is_some_and(|disk| !listed.insert(disk)) {
+            continue;
+        }
+        let disc_index = u32::try_from(drives.len()).unwrap_or(u32::MAX);
+        let device = path.to_string_lossy().into_owned();
+        let disc_name = macos_volume_name(&path);
+        let name = format!("Mounted Optical Volume ({disc_name})");
+        drives.push(DriveInfo {
+            id: drive_id(disc_index, &name, &device),
             disc_index,
             name,
             device,
-            disc_name: disc_name.clone(),
-            state: "ready".to_string(),
             status_text: format!("Disc ready: {disc_name}"),
+            disc_name,
+            state: "ready".into(),
         });
     }
     drives
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_volume_name(path: &Path) -> String {
+    resolve_bdmv_root(path)
+        .and_then(|root| read_bdmt_from_dir(&root).disc_name)
+        .or_else(|| {
+            path.file_name()?
+                .to_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Optical Volume".to_string())
+}
+
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_mount_map(contents: &str) -> HashMap<String, PathBuf> {
-    let mut map = HashMap::new();
+fn unescape_proc_mounts_path(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let (d0, d1, d2) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+            if (b'0'..=b'3').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let value = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(value);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_mount_map(contents: &str) -> Vec<(String, PathBuf)> {
+    let mut entries = Vec::new();
     for line in contents.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(dev), Some(raw_mount)) = (parts.next(), parts.next()) else {
+        let (Some(raw_dev), Some(raw_mount)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if dev.starts_with("/dev/") {
-            let unescaped = raw_mount
-                .replace("\\040", " ")
-                .replace("\\011", "\t")
-                .replace("\\012", "\n")
-                .replace("\\134", "\\");
-            map.insert(dev.to_owned(), PathBuf::from(unescaped));
+        if raw_dev.starts_with("/dev/") {
+            let dev = unescape_proc_mounts_path(raw_dev)
+                .to_string_lossy()
+                .into_owned();
+            entries.push((dev, unescape_proc_mounts_path(raw_mount)));
         }
     }
-    map
+    entries
 }
 
 #[cfg(target_os = "linux")]
-fn linux_mount_map() -> HashMap<String, PathBuf> {
-    fs::read_to_string("/proc/self/mounts")
-        .map(|contents| parse_linux_mount_map(&contents))
-        .unwrap_or_default()
+fn linux_mount_map() -> Vec<(String, PathBuf)> {
+    let raw = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    parse_linux_mount_map(&raw)
+        .into_iter()
+        .map(|(dev, mount)| {
+            let canonical = fs::canonicalize(&dev)
+                .ok()
+                .and_then(|p| p.into_os_string().into_string().ok())
+                .unwrap_or(dev);
+            (canonical, mount)
+        })
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2349,6 +3413,15 @@ fn parse_linux_sr_index(name: &str) -> Option<u32> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn parse_linux_sg_index(name: &str) -> Option<u32> {
+    let suffix = name.strip_prefix("sg")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u32>().ok()
+}
+
+#[cfg(test)]
 fn sort_linux_sr_names(names: &mut [String]) {
     names.sort_by(|a, b| {
         parse_linux_sr_index(a)
@@ -2365,6 +3438,25 @@ fn is_linux_sr_device_path(path: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn is_linux_sg_node(path: &Path) -> bool {
+    path.to_str()
+        .and_then(|text| text.strip_prefix("/dev/"))
+        .is_some_and(|name| parse_linux_sg_index(name).is_some())
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_linux_sg_device_path(path: &Path) -> bool {
+    is_linux_sg_node(path)
+        || (path.starts_with("/dev/")
+            && fs::canonicalize(path).is_ok_and(|target| is_linux_sg_node(&target)))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_optical_device_node(path: &Path) -> bool {
+    is_linux_sr_device_path(path) || is_linux_sg_node(path)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn is_linux_optical_mount_source(dev: &str) -> bool {
     if is_optical_device_path(dev) {
         return true;
@@ -2376,7 +3468,7 @@ fn is_linux_optical_mount_source(dev: &str) -> bool {
 #[cfg(any(target_os = "linux", test))]
 fn linux_optical_device_for_mount_path_in_map(
     path: &Path,
-    mounts: &HashMap<String, PathBuf>,
+    mounts: &[(String, PathBuf)],
 ) -> Option<String> {
     let (best_dev, _) = mounts
         .iter()
@@ -2388,25 +3480,48 @@ fn linux_optical_device_for_mount_path_in_map(
                 .then_with(|| mp_a.as_os_str().len().cmp(&mp_b.as_os_str().len()))
                 .then_with(|| dev_a.cmp(dev_b))
         })?;
-    is_linux_optical_mount_source(best_dev).then(|| best_dev.clone())
+    if !is_linux_optical_mount_source(best_dev) {
+        return None;
+    }
+    Some(
+        fs::canonicalize(best_dev)
+            .ok()
+            .filter(|target| is_linux_sr_device_path(target))
+            .and_then(|target| target.into_os_string().into_string().ok())
+            .unwrap_or_else(|| best_dev.clone()),
+    )
 }
 
 #[cfg(target_os = "linux")]
-fn linux_optical_device_for_mount_path(path: &Path) -> Option<String> {
+pub(crate) fn linux_optical_device_for_mount_path(path: &Path) -> Option<String> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mounts = linux_mount_map();
     linux_optical_device_for_mount_path_in_map(&canonical, &mounts)
 }
 
-#[cfg(target_os = "linux")]
-fn linux_mountpoint_for_device(device: &str) -> Option<PathBuf> {
-    let mut map = linux_mount_map();
-    if let Some(found) = map.remove(device) {
-        return Some(found);
+#[cfg(any(target_os = "linux", test))]
+fn linux_mountpoint_for_device_in_mounts(
+    device: &str,
+    mounts: &[(String, PathBuf)],
+) -> Option<PathBuf> {
+    if let Some((_, mp)) = mounts.iter().find(|(dev, _)| dev == device) {
+        return Some(mp.clone());
     }
     let canonical = fs::canonicalize(device).ok()?;
     let canonical_str = canonical.to_string_lossy();
-    map.remove(canonical_str.as_ref())
+    mounts
+        .iter()
+        .find(|(dev, _)| {
+            dev == canonical_str.as_ref()
+                || fs::canonicalize(dev).is_ok_and(|dev_canon| dev_canon == canonical)
+        })
+        .map(|(_, mp)| mp.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mountpoint_for_device(device: &str) -> Option<PathBuf> {
+    let mounts = linux_mount_map();
+    linux_mountpoint_for_device_in_mounts(device, &mounts)
 }
 
 fn strip_ext_case_insensitive<'a>(name: &'a str, ext: &str) -> &'a str {
@@ -2416,6 +3531,117 @@ fn strip_ext_case_insensitive<'a>(name: &'a str, ext: &str) -> &'a str {
         &trimmed[..trimmed.len() - ext.len()]
     } else {
         trimmed
+    }
+}
+
+fn collect_udf_bdmv_disc_files<R: SectorReader>(
+    vol: &mut UdfVolume<R>,
+) -> Result<(String, Vec<(String, u64)>), UdfError> {
+    let udf_root = match vol.list_dir("BDMV") {
+        Ok(_) => "BDMV".to_owned(),
+        Err(UdfError::FileNotFound(_) | UdfError::NotADirectory(_)) => "/".to_owned(),
+        Err(err) => return Err(err),
+    };
+    let mut files = Vec::new();
+    walk_udf_disc_files(vol, &udf_root, "BDMV", 0, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((udf_root, files))
+}
+
+fn walk_udf_disc_files<R: SectorReader>(
+    vol: &mut UdfVolume<R>,
+    udf_dir: &str,
+    out_prefix: &str,
+    depth: usize,
+    out: &mut Vec<(String, u64)>,
+) -> Result<(), UdfError> {
+    if depth > MAX_DISC_WALK_DEPTH {
+        return Ok(());
+    }
+    let entries = match vol.list_dir(udf_dir) {
+        Ok(entries) => entries,
+        Err(UdfError::FileNotFound(_) | UdfError::NotADirectory(_)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        if udf_dir == "/" && entry.name.eq_ignore_ascii_case("AACS") {
+            continue;
+        }
+        let udf_child = if udf_dir == "/" {
+            entry.name.clone()
+        } else {
+            format!("{udf_dir}/{}", entry.name)
+        };
+        let rel = format!("{out_prefix}/{}", entry.name);
+        if entry.is_dir {
+            walk_udf_disc_files(vol, &udf_child, &rel, depth + 1, out)?;
+        } else {
+            match vol.stat_icb(entry.icb.location) {
+                Ok(meta) if !meta.is_dir => out.push((rel, meta.size)),
+                Ok(_) | Err(UdfError::FileNotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_udf_bdj_manifests<R: SectorReader>(
+    vol: &mut UdfVolume<R>,
+    udf_bdmv_dir: &str,
+) -> Vec<(String, String)> {
+    let mut manifests = Vec::new();
+    for subdir in ["JAR", "BDJO", "META"] {
+        let udf_sub = if udf_bdmv_dir == "/" {
+            subdir.to_owned()
+        } else {
+            format!("{udf_bdmv_dir}/{subdir}")
+        };
+        let out_prefix = format!("BDMV/{subdir}");
+        walk_udf_bdj_manifests(vol, &udf_sub, &out_prefix, 0, &mut manifests);
+    }
+    manifests.sort_by(|a, b| a.0.cmp(&b.0));
+    manifests
+}
+
+fn walk_udf_bdj_manifests<R: SectorReader>(
+    vol: &mut UdfVolume<R>,
+    udf_dir: &str,
+    out_prefix: &str,
+    depth: usize,
+    out: &mut Vec<(String, String)>,
+) {
+    if depth > MAX_BDJ_WALK_DEPTH || out.len() >= MAX_BDJ_MANIFEST_FILES {
+        return;
+    }
+    let Ok(entries) = vol.list_dir(udf_dir) else {
+        return;
+    };
+    for entry in entries {
+        if out.len() >= MAX_BDJ_MANIFEST_FILES {
+            break;
+        }
+        let udf_child = if udf_dir == "/" {
+            entry.name.clone()
+        } else {
+            format!("{udf_dir}/{}", entry.name)
+        };
+        let rel = format!("{out_prefix}/{}", entry.name);
+        if entry.is_dir {
+            walk_udf_bdj_manifests(vol, &udf_child, &rel, depth + 1, out);
+        } else if is_static_bdj_manifest_name(&entry.name) {
+            let Ok(meta) = vol.stat_icb(entry.icb.location) else {
+                continue;
+            };
+            if meta.is_dir || meta.size > MAX_BDJ_MANIFEST_BYTES {
+                continue;
+            }
+            if let Ok(bytes) = vol.read_file(&udf_child) {
+                if let Ok(contents) = String::from_utf8(bytes) {
+                    out.push((rel, contents));
+                }
+            }
+        }
     }
 }
 
@@ -2504,16 +3730,56 @@ fn walk_bdj_manifests(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<(Str
     }
 }
 
+fn map_optical_open_error(device: &str, err: &io::Error) -> EngineError {
+    event!(
+        Level::Error,
+        "optical_open_failed",
+        format!("Opening optical transport for {device} failed: {err}"),
+        device = device,
+    );
+    match err.kind() {
+        io::ErrorKind::WouldBlock => {
+            EngineError::DriveBusy(format!("optical drive {device} is busy: {err}"))
+        }
+        io::ErrorKind::PermissionDenied => {
+            EngineError::DeviceAccessDenied(format!("permission denied opening {device}: {err}"))
+        }
+        io::ErrorKind::NotFound => {
+            EngineError::NoDisc(format!("no optical drive or disc found at {device}: {err}"))
+        }
+        io::ErrorKind::InvalidInput => {
+            EngineError::InvalidArguments(format!("invalid optical device path {device}: {err}"))
+        }
+        _ if is_busy_os_error(err) => {
+            EngineError::DriveBusy(format!("optical drive {device} is busy: {err}"))
+        }
+        _ if is_no_medium_os_error(err) => {
+            EngineError::NoDisc(format!("no disc inserted at {device}"))
+        }
+        _ => EngineError::ReadError(format!(
+            "failed to open optical SCSI transport for {device}: {err}"
+        )),
+    }
+}
+
 fn map_udf_open_error(path: &Path, err: &UdfError) -> EngineError {
     let optical = is_optical_device_path(&path.to_string_lossy());
     match err {
         UdfError::Io { source, .. } => match source.kind() {
+            io::ErrorKind::WouldBlock => EngineError::DriveBusy(format!(
+                "optical drive {} is busy: {source}",
+                path.display()
+            )),
             io::ErrorKind::PermissionDenied => EngineError::DeviceAccessDenied(format!(
                 "permission denied opening {}: {source}",
                 path.display()
             )),
             io::ErrorKind::NotFound => EngineError::NoDisc(format!(
                 "no UDF optical image or disc found at {}",
+                path.display()
+            )),
+            _ if is_busy_os_error(source) => EngineError::DriveBusy(format!(
+                "optical drive {} is busy: {source}",
                 path.display()
             )),
             _ if is_no_medium_os_error(source) => {
@@ -2536,6 +3802,25 @@ fn map_udf_open_error(path: &Path, err: &UdfError) -> EngineError {
             "failed to open UDF image {}: {err}",
             path.display()
         )),
+    }
+}
+
+fn is_busy_os_error(err: &io::Error) -> bool {
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        code == 16 // EBUSY
+    }
+    #[cfg(windows)]
+    {
+        matches!(code, 32 | 33 | 170) // ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_BUSY
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
     }
 }
 

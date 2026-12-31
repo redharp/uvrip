@@ -53,6 +53,12 @@ impl SenseCode {
     /// `06/29/00` — Unit Attention / Power On, Reset, or Bus Device Reset Occurred.
     pub const UNIT_ATTENTION_RESET: Self = Self::new(0x06, 0x29, 0x00);
 
+    /// `06/28/00` — Unit Attention / Not Ready to Ready Change, Medium May Have Changed.
+    pub const MEDIA_MAY_HAVE_CHANGED: Self = Self::new(0x06, 0x28, 0x00);
+
+    /// `02/3A/00` — Not Ready / Medium Not Present.
+    pub const MEDIUM_NOT_PRESENT: Self = Self::new(0x02, 0x3A, 0x00);
+
     /// Creates a new [`SenseCode`].
     #[must_use]
     pub const fn new(key: u8, asc: u8, ascq: u8) -> Self {
@@ -71,10 +77,23 @@ impl SenseCode {
         self.key == 0x05 && self.asc == 0x24 && self.ascq == 0x00
     }
 
-    /// Returns `true` for `06/29/00` (Unit Attention / Power On, Reset, or Bus Device Reset).
+    /// Returns `true` for `06/29/00..=04` (Unit Attention / Power On, Bus, or Device Reset)
+    /// and `06/28/00` (Not Ready to Ready Change / Medium May Have Changed).
     #[must_use]
     pub const fn is_unit_attention_reset(self) -> bool {
-        self.key == 0x06 && self.asc == 0x29 && self.ascq == 0x00
+        (self.key == 0x06 && self.asc == 0x29 && self.ascq <= 0x04) || self.is_media_changed()
+    }
+
+    /// Returns `true` for `06/28/00` (Unit Attention / Medium May Have Changed).
+    #[must_use]
+    pub const fn is_media_changed(self) -> bool {
+        self.key == 0x06 && self.asc == 0x28 && self.ascq == 0x00
+    }
+
+    /// Returns `true` for `02/3A/*` (Not Ready / Medium Not Present).
+    #[must_use]
+    pub const fn is_no_medium(self) -> bool {
+        self.key == 0x02 && self.asc == 0x3A
     }
 }
 
@@ -122,9 +141,67 @@ pub enum TransportError {
     /// Operation was cancelled via the active cancellation flag.
     #[error("optical transport operation cancelled")]
     Cancelled,
+    /// The OS reported a lost drive or invalidated media handle.
+    #[error("optical drive session lost (OS error {0})")]
+    DriveLost(i32),
+    /// Transient busy/contention error (e.g. `WouldBlock`, `EBUSY`, or macOS
+    /// `DiskArbitration` settling) eligible for bounded retry during handle reopen.
+    #[error("optical transport temporarily busy: {0}")]
+    TransientBusy(String),
     /// Unclassified OS/bridge I/O failure.
     #[error("optical transport I/O error: {0}")]
     Io(String),
+}
+
+impl TransportError {
+    /// Classifies an [`std::io::Error`] into [`Self::TransientBusy`] when it
+    /// indicates `WouldBlock`, or [`Self::Io`] otherwise.
+    #[must_use]
+    pub fn from_io_error(err: &std::io::Error) -> Self {
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Self::TransientBusy(err.to_string())
+        } else {
+            Self::Io(err.to_string())
+        }
+    }
+
+    /// The current handle can no longer be trusted, even for speed changes.
+    #[must_use]
+    pub const fn is_session_reset(&self) -> bool {
+        matches!(self, Self::DriveLost(_))
+            || matches!(
+                self,
+                Self::Sense(sense) if sense.is_unit_attention_reset() || sense.is_media_changed()
+            )
+    }
+
+    /// Returns `true` when the drive reported `02/3A/*` (Medium Not Present).
+    #[must_use]
+    pub const fn is_no_medium(&self) -> bool {
+        matches!(self, Self::Sense(sense) if sense.is_no_medium())
+    }
+
+    /// Returns `true` when this error represents a transient busy/contention
+    /// condition eligible for bounded retry during handle reopen.
+    #[must_use]
+    pub fn is_transient_busy(&self) -> bool {
+        match self {
+            Self::TransientBusy(_) => true,
+            Self::Io(msg) => is_transient_busy_io_message(msg),
+            _ => false,
+        }
+    }
+}
+
+fn is_transient_busy_io_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("would block")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("device or resource busy")
+        || lower.contains("0xe00002d5")
+        || lower.contains("0xf8da0002")
+        || lower.contains("0xf8da0004")
+        || lower.contains("obtainexclusiveaccess remained busy")
 }
 
 /// Platform-neutral optical block read and recovery control transport.

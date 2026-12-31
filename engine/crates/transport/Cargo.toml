@@ -18,8 +18,10 @@ cast_precision_loss = "allow"
 cast_lossless = "allow"
 
 [dependencies]
+uvrip-diag = { path = "../diag" }
 crc32fast.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -27,4 +29,3 @@ libc = "0.2"
 
 [dev-dependencies]
 uvrip-testgen = { path = "../testgen" }
-serde_json.workspace = true

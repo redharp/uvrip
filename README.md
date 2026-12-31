@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Blu-ray to MKV in two commands.</strong><br>
-  Pick a title, keep your favorite tracks, and save the original video without re-encoding.
+  Pure Rust, zero re-encode. Reads the drive itself, keeps the original streams, and speaks NDJSON to your scripts.
 </p>
 
 <p align="center">
@@ -20,37 +20,51 @@
   <a href="#try-it-without-a-disc">Demo</a> ·
   <a href="#choose-your-tracks">Tracks</a> ·
   <a href="#use-it-in-a-script">Scripts</a> ·
-  <a href="engine/README.md">Guide</a>
+  <a href="#talk-to-the-drive">Drives</a> ·
+  <a href="engine/README.md">Engine guide</a>
 </p>
+
+- **Lossless by construction.** Video, audio and subtitles go into Matroska untouched. Nothing is re-encoded.
+- **Talks to the drive.** Native SCSI pass-through on Windows, Linux and macOS, with block retries, bad-sector isolation, speed stepping and a two-minute reconnect window if the drive drops out.
+- **Quick on its feet.** Demux, mux and verify run at [708 MiB/s](engine/PERFORMANCE.md) on a synthetic workload, so the drive sets the pace.
+- **Built for pipes.** Tables in a terminal, versioned NDJSON in a pipe, stable error and exit codes either way.
+- **Never clobbers.** Writes a `.partial`, rechecks the source, then saves without overwriting an existing file.
+- **Clean licensing.** MIT. Every dependency is MIT, Apache-2.0, Unlicense or Unicode-3.0. `unsafe` stays fenced inside the OS pass-through modules.
 
 ## Quick start
 
-Download the package above, extract it, and open a terminal in the folder containing UVRIP. Scan your disc, then use the title number you want to save. These examples use title `0`.
+Download a build above, extract it, and open a terminal in that folder. Scan, pick a title, rip.
 
-**Windows · PowerShell**
+**Windows** · PowerShell
 
 ```powershell
 .\uvrip.exe scan --device E:
 .\uvrip.exe rip --device E: --title 0 --output ./rips
 ```
 
-**Linux · Terminal**
+**Linux** · Terminal
 
 ```sh
 ./uvrip scan --device /dev/sr0
 ./uvrip rip --device /dev/sr0 --title 0 --output ./rips
 ```
 
-Your movie lands in **`./rips/title_00.mkv`** with all audio and subtitle tracks. UVRIP won’t overwrite an existing file.
+**macOS** · Terminal · build from source with Rust 1.88+ and the Xcode Command Line Tools
 
-**Need your drive name?** Run `.\uvrip.exe drives` or `./uvrip drives`. You can also pass a folder containing `BDMV/` or a UDF disc image to `--device`.
+```sh
+make build && cd engine/target/release
+./uvrip drives
+./uvrip rip --device /dev/disk4 --title 0 --output ./rips
+```
+
+Your movie lands in **`./rips/title_00.mkv`** with every audio and subtitle track. Not sure of the device? `uvrip drives` lists them. `--device` also takes a folder containing `BDMV/` or a UDF disc image, and on macOS a mounted `/Volumes/...` path or the `ioreg:` ID from `drives`.
 
 > [!NOTE]
-> Protected discs need your own [local keys](engine/README.md#local-keys). Check [drive support](engine/README.md#optical-drives) for LG and Pioneer firmware compatibility.
+> Protected discs need your own [local keys](engine/README.md#local-keys); UVRIP ships none. A protected rip [prepares supported LG and Pioneer drives](engine/README.md#drive-preparation) on its own. On a Mac, direct reads can unmount the disc ([details](engine/README.md#macos)).
 
 ## Try it without a disc
 
-Give it a spin with two simulated titles. No drive or key files required. The examples below use `uvrip` for short. From the extracted folder, use `.\uvrip.exe` on Windows or `./uvrip` on Linux.
+No drive, no keys, no popcorn. Two simulated titles:
 
 ```sh
 uvrip scan --device mock:// --mock-titles 2
@@ -58,18 +72,20 @@ uvrip scan --device mock:// --mock-titles 2
 
 [![Terminal scan of a simulated disc. Title 0 is the suggested 90-minute feature. Title 1 runs 30 minutes and 30 seconds.](docs/images/scan.svg)](docs/images/scan.svg)
 
-The `*` marks the suggested title. **Next** gives you a command to copy. A mock rip writes a text placeholder, so switch to a real source for a playable MKV.
+`*` marks the suggested title and **Next** hands you the rip command. A mock rip writes a text placeholder, so point it at a real source for a playable MKV.
+
+<sub>Examples from here on say `uvrip`. In the extracted folder that's `.\uvrip.exe` on Windows or `./uvrip` elsewhere.</sub>
 
 ## Choose your tracks
 
-**Prefer English or French audio and skip subtitles.** If neither language matches, UVRIP keeps the primary audio.
+English or French audio, no subtitles. If neither language matches, UVRIP keeps the primary audio.
 
 ```sh
 uvrip rip --device ./disc --title 0 --output ./preferred \
   --audio preferred --languages eng,fra --subtitles none
 ```
 
-**Pick exact tracks from an ISO.** This example keeps English and Japanese audio plus English subtitles. Use [jq](https://jqlang.org/) to find the track IDs for your title first.
+Exact streams from an ISO: find the track IDs with [jq](https://jqlang.org/), then keep English and Japanese audio plus English subtitles.
 
 ```sh
 uvrip scan --device ./movie.iso --json |
@@ -78,11 +94,11 @@ uvrip rip --device ./movie.iso --title 0 --output ./extras \
   --audio-pids 4352,4353 --subtitle-pids 4608
 ```
 
-See every track option with `uvrip help rip`.
+Every track option: `uvrip help rip`.
 
 ## Use it in a script
 
-In a terminal, `scan` prints a table. In a pipe, it emits one JSON object per line. Pull out the title index, playlist, and duration in seconds with jq.
+Pipe it and `scan` switches from a table to one JSON object per line.
 
 ```sh
 uvrip scan --device mock:// --mock-titles 2 |
@@ -95,9 +111,9 @@ uvrip scan --device mock:// --mock-titles 2 |
 ```
 
 <details>
-<summary><strong>Scan once and open the selected playlist directly</strong></summary>
+<summary><strong>Scan once, rip the exact playlist you saw</strong></summary>
 
-When the scan reports `supports_playlist: true`, reuse the playlist and selection ID from that scan. This Bash example saves title `0` without searching every playlist again.
+When the scan reports `supports_playlist: true`, hand its playlist and selection ID back to `rip` and skip the second playlist search.
 
 ```bash
 set -euo pipefail
@@ -111,9 +127,11 @@ uvrip rip --device "$source_dir" --title "$title" --output ./reuse \
   --playlist "$playlist" --expected-selection "$selection"
 ```
 
-If the selection changed, UVRIP stops with `stale_selection`. Scan the new source before trying again. The [embedding guide](engine/README.md#embedding-the-cli) covers progress events, diagnostics, and cancellation.
+If the disc changed underneath you, UVRIP stops with `stale_selection`. Scan again and retry.
 
 </details>
+
+Building an app on top? The [NDJSON protocol](engine/README.md#ndjson-protocol) covers frames, cancellation and [exit codes](engine/README.md#exit-codes).
 
 ## Check a file
 
@@ -121,33 +139,45 @@ If the selection changed, UVRIP stops with `stale_selection`. Scan the new sourc
 uvrip verify-mkv ./rips/title_00.mkv
 ```
 
-Add `--json` for a machine-readable report. UVRIP checks the Matroska structure. Play the tracks you care about to confirm they decode correctly.
+Checks the Matroska structure; add `--json` for a machine-readable report. Play the tracks you care about to confirm they decode.
+
+## Talk to the drive
+
+UVRIP reads mounted discs through the filesystem and switches to direct SCSI reads when it has to, such as an unmounted drive on Linux or macOS. Force direct reads, check firmware, or capture a drive report:
+
+```sh
+uvrip rip --device /dev/sr0 --title 0 --output ./rips --read-profile standard
+uvrip check-drive-init --device /dev/sr0   # supported firmware? no runtime upload
+uvrip capture-drive --device /dev/sr0 --output drive-report.json
+```
+
+Read profiles, recovery and per-platform details live in [optical drives](engine/README.md#optical-drives). To ask for a new drive, [attach a report](engine/README.md#report-an-unknown-drive) to an issue after reading it yourself.
 
 <details>
-<summary><strong>Drive checks, storage, and troubleshooting</strong></summary>
+<summary><strong>Storage, logs and troubleshooting</strong></summary>
 
-- **Drive support** — Run `uvrip check-drive-init --device E:` with an idle drive to check firmware support without loading a runtime. A rip handles [drive preparation](engine/README.md#preparing-a-drive) automatically.
-- **Free space** — Allow space for the title plus headroom. A share that needs a separate final copy can require twice the title size. See [output and scratch space](engine/README.md#output-and-scratch-space).
-- **Read problems** — See [diagnostics](engine/README.md#diagnose-a-failed-scan-or-rip) for logs and [drive reports](engine/README.md#report-an-unknown-drive) for an unrecognized model.
+- **Free space.** Plan for the title plus headroom. A destination that needs a separate final copy can need twice the title size. See [storage](engine/README.md#storage-and-atomic-output).
+- **Logs.** `--log-file ./rip.jsonl` saves one event per line. The [diagnostics](engine/README.md#diagnostics) table maps symptoms to events.
+- **Settings.** Every `UVRIP_*` variable is listed under [environment variables](engine/README.md#environment-variables).
 
 </details>
 
 <details>
-<summary><strong>Build, test, and contribute</strong></summary>
+<summary><strong>Build, test and contribute</strong></summary>
 
-To install from source, run this from the repository root with [Rust 1.88 or newer](https://rustup.rs/).
+Install from source with [Rust 1.88 or newer](https://rustup.rs/), from the repository root:
 
 ```sh
 cargo install --locked --path engine/crates/cli
 ```
 
-The Rust workspace lives in [engine/](engine/). Run the checks from the repository root with Make, rustfmt, and Clippy. The tests generate their own media.
+Run the same checks as CI. The tests generate their own media.
 
 ```sh
 make lint test build
 ```
 
-For Windows commands, see [Contributing](CONTRIBUTING.md). Explore the [CLI](engine/crates/cli), [muxer](engine/crates/bdmv-mux), [MKV verifier](engine/crates/mkv-verify), or [mux benchmark](engine/PERFORMANCE.md).
+Windows commands and house rules are in [Contributing](CONTRIBUTING.md). The [crate map](engine/README.md#crate-map) shows where things live, and the [mux benchmark](engine/PERFORMANCE.md) shows how fast.
 
 </details>
 

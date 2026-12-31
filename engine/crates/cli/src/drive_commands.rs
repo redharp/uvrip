@@ -17,7 +17,9 @@ use uvrip_drive_init::pioneer::{
     DiscOperation, PioneerIdentityError, PioneerInitError, PioneerInitStep, PioneerReadOptions,
     ScsiCompletionDetail,
 };
-use uvrip_drive_init::scsi::{DataTransfer, ScsiRequest, ScsiResponse, ScsiTransport};
+use uvrip_drive_init::scsi::{
+    has_benign_driver_status, DataTransfer, ScsiRequest, ScsiResponse, ScsiTransport,
+};
 use uvrip_scsi::{AccessMode, NativeScsiDevice};
 
 use crate::protocol::{CancelToken, EngineError, NdjsonWriter, ProtocolError, PROTOCOL_VERSION};
@@ -51,10 +53,8 @@ pub fn parse(args: &[String], initialize: bool) -> Result<Options, EngineError> 
             "--device" => {
                 let value = inline
                     .or_else(|| args.next())
-                    .filter(|value| {
-                        let value = value.trim_start();
-                        !value.is_empty() && !value.starts_with('-')
-                    })
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
                     .ok_or_else(|| arguments(format!("missing or invalid value for {flag}")))?;
                 device.replace(value.to_owned()).is_some()
             }
@@ -81,12 +81,33 @@ pub fn parse(args: &[String], initialize: bool) -> Result<Options, EngineError> 
     })
 }
 
+pub(crate) fn resolve_scsi_device(device: &str) -> String {
+    let trimmed = device.trim();
+    #[cfg(target_os = "linux")]
+    if !trimmed.starts_with("/dev/") && !crate::local_backend::is_optical_device_path(trimmed) {
+        if let Some(optical) =
+            crate::local_backend::linux_optical_device_for_mount_path(std::path::Path::new(trimmed))
+        {
+            return optical;
+        }
+    }
+    trimmed.to_owned()
+}
+
+pub(crate) fn open_native_scsi_device(
+    device: &str,
+    mode: AccessMode,
+) -> io::Result<NativeScsiDevice> {
+    let resolved = resolve_scsi_device(device);
+    NativeScsiDevice::open(&resolved, mode)
+}
+
 pub fn run(
     options: &Options,
     stdout: &mut impl Write,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
-    run_with(options, stdout, cancel, NativeScsiDevice::open).map_err(|mut error| {
+    run_with(options, stdout, cancel, open_native_scsi_device).map_err(|mut error| {
         if let EngineError::DriveInit {
             code: "unsupported_drive_firmware" | "drive_identity_rejected",
             message,
@@ -111,7 +132,7 @@ pub(crate) fn prepare_optical_drive_for_rip(
     device: &str,
     cancel: &CancelToken,
 ) -> Result<bool, EngineError> {
-    prepare_optical_drive_for_rip_with(device, cancel, NativeScsiDevice::open)
+    prepare_optical_drive_for_rip_with(device, cancel, open_native_scsi_device)
 }
 
 fn prepare_optical_drive_for_rip_with<T: ScsiTransport<Error = io::Error>>(
@@ -120,7 +141,7 @@ fn prepare_optical_drive_for_rip_with<T: ScsiTransport<Error = io::Error>>(
     open: impl FnOnce(&str, AccessMode) -> io::Result<T>,
 ) -> Result<bool, EngineError> {
     check_cancel(cancel)?;
-    let scsi_device = match open(device, AccessMode::ReadWrite) {
+    let mut scsi_device = match open(device, AccessMode::ReadWrite) {
         Ok(dev) => dev,
         Err(error)
             if matches!(
@@ -132,6 +153,13 @@ fn prepare_optical_drive_for_rip_with<T: ScsiTransport<Error = io::Error>>(
         }
         Err(_) => return Ok(false),
     };
+    prepare_connected_drive(&mut scsi_device, cancel)
+}
+
+pub(crate) fn prepare_connected_drive(
+    scsi_device: &mut impl ScsiTransport<Error = io::Error>,
+    cancel: &CancelToken,
+) -> Result<bool, EngineError> {
     let mut transport = TracingTransport {
         device: scsi_device,
         log: None::<NdjsonWriter<&mut io::Sink>>,
@@ -168,9 +196,9 @@ fn run_with<T: ScsiTransport<Error = io::Error>>(
         AccessMode::Discovery
     };
     let (profile, outcome) = {
-        let device = open(&options.device, access).map_err(|error| open_error(&error))?;
+        let mut device = open(&options.device, access).map_err(|error| open_error(&error))?;
         let mut transport = TracingTransport {
-            device,
+            device: &mut device,
             log: options.json.then(|| NdjsonWriter::new(&mut *stdout)),
             cancel,
         };
@@ -368,13 +396,36 @@ fn discover_identity(
     if cancel.is_cancelled() {
         return Err(trace_failure("the INQUIRY", &TraceError::Cancelled));
     }
-    if inquiry.data.len() != 96
-        || inquiry.transferred != 96
-        || inquiry.scsi_status != 0
-        || inquiry.host_status != 0
-        || inquiry.driver_status != 0
-        || inquiry.residual != 0
-    {
+    let valid_completion = inquiry.scsi_status == 0
+        && inquiry.host_status == 0
+        && has_benign_driver_status(&inquiry)
+        && inquiry.transferred == inquiry.data.len()
+        && inquiry.transferred.checked_add(inquiry.residual) == Some(96);
+    if !valid_completion {
+        return Err(failure(
+            "drive_completion_rejected",
+            format!(
+                "Unexpected status or length during the INQUIRY ({}).",
+                ScsiCompletionDetail::from_response(&inquiry)
+            ),
+        ));
+    }
+    if inquiry.data.len() != 96 {
+        // Generic non-LG/non-Pioneer optical drives commonly return a standard
+        // 36-byte (or 56-byte) INQUIRY for an allocation length of 96. Treat
+        // those as unsupported drives so automatic rip preparation skips them
+        // cleanly instead of aborting the rip.
+        if (36..96).contains(&inquiry.data.len()) && (inquiry.data[0] & 0x1f) == 5 {
+            let mut padded = [0u8; 96];
+            padded[..inquiry.data.len()].copy_from_slice(&inquiry.data);
+            padded[0] = 5;
+            if !catalog::supports_inquiry(&padded) && !lg::supports_inquiry(&padded) {
+                return Err(failure(
+                    "unsupported_drive_firmware",
+                    "The device does not identify as a supported LG or Pioneer optical drive.",
+                ));
+            }
+        }
         return Err(failure(
             "drive_completion_rejected",
             format!(
@@ -703,7 +754,7 @@ enum TraceError {
 }
 
 struct TracingTransport<'a, T, W> {
-    device: T,
+    device: &'a mut T,
     log: Option<NdjsonWriter<&'a mut W>>,
     cancel: &'a CancelToken,
 }

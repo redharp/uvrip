@@ -26,10 +26,53 @@ const MAX_VDS_SECTORS: u32 = 256;
 const MAX_VDP_HOPS: usize = 16;
 const MAX_AED_HOPS: usize = 4096;
 
+/// Safe default per-read sector cap for raw optical devices (64 sectors = 128 KiB).
+/// Keeps raw device `read()` syscalls within macOS `/dev/rdiskN` and USB bridge
+/// controller limits unless overridden with [`FileSectorReader::with_max_chunk_sectors`].
+pub const DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS: u32 = 64;
+
+/// Action returned by a chunk re-read policy when a streaming consumer rejects a chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkRereadAction {
+    /// Stop retrying and propagate the consumer's error.
+    Stop,
+    /// Optionally read another region of the clip to bust the drive's read buffer,
+    /// then re-read the rejected chunk and offer it again.
+    Retry {
+        /// Optional `(byte_offset, byte_len)` range within the clip to read before retrying.
+        seek_away: Option<(u64, usize)>,
+    },
+}
+
 /// Abstract random-access optical sector reader delivering 2048-byte sectors.
 pub trait SectorReader {
     /// Reads a single 2048-byte logical sector at physical `lba`.
     fn read_sector(&mut self, lba: u64) -> Result<[u8; SECTOR_SIZE], UdfError>;
+
+    /// Reads `sector_count` contiguous 2048-byte logical sectors starting at physical `lba`.
+    fn read_sectors(&mut self, lba: u64, sector_count: u32) -> Result<Vec<u8>, UdfError> {
+        let count = usize::try_from(sector_count).map_err(|_| UdfError::SectorRead {
+            lba,
+            reason: "sector count overflow".to_owned(),
+        })?;
+        let byte_len = count
+            .checked_mul(SECTOR_SIZE)
+            .ok_or_else(|| UdfError::SectorRead {
+                lba,
+                reason: "sector byte length overflow".to_owned(),
+            })?;
+        let mut out = Vec::with_capacity(byte_len);
+        for offset in 0..u64::from(sector_count) {
+            let sector_lba = lba
+                .checked_add(offset)
+                .ok_or_else(|| UdfError::SectorRead {
+                    lba,
+                    reason: "LBA overflow".to_owned(),
+                })?;
+            out.extend_from_slice(&self.read_sector(sector_lba)?);
+        }
+        Ok(out)
+    }
 
     /// Returns the total number of 2048-byte sectors in the backing media, if known.
     fn sector_count(&self) -> Option<u64>;
@@ -38,6 +81,10 @@ pub trait SectorReader {
 impl<R: SectorReader + ?Sized> SectorReader for &mut R {
     fn read_sector(&mut self, lba: u64) -> Result<[u8; SECTOR_SIZE], UdfError> {
         (**self).read_sector(lba)
+    }
+
+    fn read_sectors(&mut self, lba: u64, sector_count: u32) -> Result<Vec<u8>, UdfError> {
+        (**self).read_sectors(lba, sector_count)
     }
 
     fn sector_count(&self) -> Option<u64> {
@@ -84,6 +131,36 @@ impl SectorReader for SliceSectorReader<'_> {
         Ok(buf)
     }
 
+    fn read_sectors(&mut self, lba: u64, sector_count: u32) -> Result<Vec<u8>, UdfError> {
+        if sector_count == 0 {
+            return Ok(Vec::new());
+        }
+        let total = (self.data.len() / SECTOR_SIZE) as u64;
+        let end_lba = lba
+            .checked_add(u64::from(sector_count))
+            .ok_or(UdfError::OutOfBounds {
+                lba,
+                sector_count: total,
+            })?;
+        if end_lba > total {
+            return Err(UdfError::OutOfBounds {
+                lba: end_lba - 1,
+                sector_count: total,
+            });
+        }
+        let start =
+            usize::try_from(lba * SECTOR_SIZE as u64).map_err(|_| UdfError::OutOfBounds {
+                lba,
+                sector_count: total,
+            })?;
+        let end =
+            usize::try_from(end_lba * SECTOR_SIZE as u64).map_err(|_| UdfError::OutOfBounds {
+                lba: end_lba - 1,
+                sector_count: total,
+            })?;
+        Ok(self.data[start..end].to_vec())
+    }
+
     fn sector_count(&self) -> Option<u64> {
         Some((self.data.len() / SECTOR_SIZE) as u64)
     }
@@ -94,25 +171,66 @@ impl SectorReader for SliceSectorReader<'_> {
 pub struct FileSectorReader {
     file: File,
     sectors: Option<u64>,
+    max_chunk_sectors: Option<u32>,
 }
 
 impl FileSectorReader {
-    /// Opens an existing image file at `path` for read-only sector access.
+    /// Opens an existing image file or raw optical device at `path` for read-only
+    /// sector access.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, UdfError> {
-        let file = File::open(path).map_err(|source| UdfError::Io { lba: None, source })?;
+        let file = uvrip_transport::open_raw_device_readonly(path.as_ref())
+            .map_err(|source| UdfError::Io { lba: None, source })?;
         Self::new(file)
     }
 
-    /// Wraps an already-open [`File`], probing its sector length when available.
+    /// Wraps an already-open [`File`], probing its sector length when available
+    /// and applying [`DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS`] for non-regular files.
     pub fn new(mut file: File) -> Result<Self, UdfError> {
-        let byte_len = file
-            .metadata()
-            .ok()
-            .map(|m| m.len())
+        let meta = file.metadata().ok();
+        let is_regular = meta.as_ref().is_some_and(std::fs::Metadata::is_file);
+        let byte_len = meta
+            .as_ref()
+            .map(std::fs::Metadata::len)
             .filter(|&len| len > 0)
+            .or_else(|| uvrip_transport::probe_device_size_bytes(&file).filter(|&len| len > 0))
             .or_else(|| file.seek(SeekFrom::End(0)).ok().filter(|&len| len > 0));
         let sectors = byte_len.map(|len| len / SECTOR_SIZE as u64);
-        Ok(Self { file, sectors })
+        let max_chunk_sectors = if is_regular {
+            None
+        } else {
+            Some(DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS)
+        };
+        Ok(Self {
+            file,
+            sectors,
+            max_chunk_sectors,
+        })
+    }
+
+    /// Caps each underlying `File::read_exact` call in [`SectorReader::read_sectors`]
+    /// to at most `max_chunk_sectors` optical sectors (`max_chunk_sectors.max(1)`).
+    #[must_use]
+    pub fn with_max_chunk_sectors(mut self, max_chunk_sectors: u32) -> Self {
+        self.max_chunk_sectors = Some(max_chunk_sectors.max(1));
+        self
+    }
+
+    /// Returns the configured maximum sectors per underlying file read, if set.
+    #[must_use]
+    pub const fn max_chunk_sectors(&self) -> Option<u32> {
+        self.max_chunk_sectors
+    }
+
+    /// Use the block device's reported size when metadata and seek cannot give its length.
+    /// Applies [`DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS`] unless overridden with
+    /// [`Self::with_max_chunk_sectors`].
+    #[must_use]
+    pub const fn with_sector_count(file: File, sectors: u64) -> Self {
+        Self {
+            file,
+            sectors: Some(sectors),
+            max_chunk_sectors: Some(DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS),
+        }
     }
 
     /// Returns a shared reference to the underlying [`File`].
@@ -160,9 +278,77 @@ impl SectorReader for FileSectorReader {
         Ok(buf)
     }
 
+    fn read_sectors(&mut self, lba: u64, sector_count: u32) -> Result<Vec<u8>, UdfError> {
+        if sector_count == 0 {
+            return Ok(Vec::new());
+        }
+        let end_lba =
+            lba.checked_add(u64::from(sector_count))
+                .ok_or_else(|| UdfError::SectorRead {
+                    lba,
+                    reason: "LBA range overflow".to_owned(),
+                })?;
+        if let Some(total) = self.sectors {
+            if end_lba > total {
+                return Err(UdfError::OutOfBounds {
+                    lba: end_lba - 1,
+                    sector_count: total,
+                });
+            }
+        }
+        let byte_offset =
+            lba.checked_mul(SECTOR_SIZE as u64)
+                .ok_or_else(|| UdfError::SectorRead {
+                    lba,
+                    reason: "byte offset overflow".to_owned(),
+                })?;
+        let total_bytes = (sector_count as usize)
+            .checked_mul(SECTOR_SIZE)
+            .ok_or_else(|| UdfError::SectorRead {
+                lba,
+                reason: "sector byte length overflow".to_owned(),
+            })?;
+        self.file
+            .seek(SeekFrom::Start(byte_offset))
+            .map_err(|source| UdfError::Io {
+                lba: Some(lba),
+                source,
+            })?;
+        let mut buf = vec![0u8; total_bytes];
+        read_sectors_chunked(&mut self.file, lba, &mut buf, self.max_chunk_sectors)?;
+        Ok(buf)
+    }
+
     fn sector_count(&self) -> Option<u64> {
         self.sectors
     }
+}
+
+fn read_sectors_chunked<R: Read>(
+    reader: &mut R,
+    lba: u64,
+    buf: &mut [u8],
+    max_chunk_sectors: Option<u32>,
+) -> Result<(), UdfError> {
+    let total_bytes = buf.len();
+    let max_chunk_bytes = max_chunk_sectors
+        .map_or(total_bytes, |n| {
+            (n.max(1) as usize).saturating_mul(SECTOR_SIZE)
+        })
+        .max(SECTOR_SIZE);
+    let mut offset = 0usize;
+    while offset < total_bytes {
+        let step = (total_bytes - offset).min(max_chunk_bytes);
+        let cur_lba = lba + (offset / SECTOR_SIZE) as u64;
+        reader
+            .read_exact(&mut buf[offset..offset + step])
+            .map_err(|source| UdfError::Io {
+                lba: Some(cur_lba),
+                source,
+            })?;
+        offset += step;
+    }
+    Ok(())
 }
 
 /// Optical [`SectorReader`] wrapping [`uvrip_transport::RecoveringReader`]
@@ -196,8 +382,13 @@ where
         config: RecoveryConfig,
         total_sectors: Option<u64>,
     ) -> Self {
+        let reader = RecoveringReader::new(transport, verifier, config);
+        let reader = match total_sectors {
+            Some(sectors) => reader.with_disc_sectors(sectors),
+            None => reader,
+        };
         Self {
-            reader: RecoveringReader::new(transport, verifier, config),
+            reader,
             total_sectors,
         }
     }
@@ -257,6 +448,52 @@ where
         let mut buf = [0u8; SECTOR_SIZE];
         buf.copy_from_slice(&recovered.data);
         Ok(buf)
+    }
+
+    fn read_sectors(&mut self, lba: u64, sector_count: u32) -> Result<Vec<u8>, UdfError> {
+        if sector_count == 0 {
+            return Ok(Vec::new());
+        }
+        let end_lba =
+            lba.checked_add(u64::from(sector_count))
+                .ok_or_else(|| UdfError::SectorRead {
+                    lba,
+                    reason: "LBA range overflow".to_owned(),
+                })?;
+        if let Some(total) = self.total_sectors {
+            if end_lba > total {
+                return Err(UdfError::OutOfBounds {
+                    lba: end_lba - 1,
+                    sector_count: total,
+                });
+            }
+        }
+        let expected_bytes = (sector_count as usize)
+            .checked_mul(SECTOR_SIZE)
+            .ok_or_else(|| UdfError::SectorRead {
+                lba,
+                reason: "sector byte length overflow".to_owned(),
+            })?;
+        let recovered = self
+            .reader
+            .read_range(lba, sector_count)
+            .map_err(|source| UdfError::Transport { lba, source })?;
+        if !recovered.damage_map.is_empty() {
+            return Err(UdfError::SectorRead {
+                lba,
+                reason: format!("unrecoverable sector in damage map at LBA {lba}"),
+            });
+        }
+        if recovered.data.len() != expected_bytes {
+            return Err(UdfError::SectorRead {
+                lba,
+                reason: format!(
+                    "unexpected recovered range size {} (expected {expected_bytes})",
+                    recovered.data.len()
+                ),
+            });
+        }
+        Ok(recovered.data)
     }
 
     fn sector_count(&self) -> Option<u64> {
@@ -368,14 +605,15 @@ impl<R: SectorReader> UdfVolume<R> {
     pub fn open(mut reader: R) -> Result<Self, UdfError> {
         let (avdp_lba, avdp) = locate_avdp(&mut reader)?;
 
-        let (vds, vds_failover_used) =
-            if let Ok(vds) = parse_vds_sequence(&mut reader, avdp.main_vds) {
-                (vds, false)
-            } else {
-                let reserve = parse_vds_sequence(&mut reader, avdp.reserve_vds)
-                    .map_err(|_| UdfError::VdsUnavailable)?;
-                (reserve, true)
-            };
+        let (vds, vds_failover_used) = match parse_vds_sequence(&mut reader, avdp.main_vds) {
+            Ok(vds) => (vds, false),
+            Err(err) if err.is_fatal_transport() => return Err(err),
+            Err(_) => match parse_vds_sequence(&mut reader, avdp.reserve_vds) {
+                Ok(reserve) => (reserve, true),
+                Err(err) if err.is_fatal_transport() => return Err(err),
+                Err(_) => return Err(UdfError::VdsUnavailable),
+            },
+        };
 
         if vds.lvd.logical_block_size != SECTOR_SIZE as u32 {
             return Err(UdfError::UnsupportedBlockSize(vds.lvd.logical_block_size));
@@ -541,21 +779,88 @@ impl<R: SectorReader> UdfVolume<R> {
     pub(crate) fn visit_file_chunks<E>(
         &mut self,
         path: &str,
-        chunk_len: usize,
+        read_chunk_len: usize,
+        align_bytes: usize,
         map_error: impl Fn(UdfError) -> E,
+        mut on_reread: impl FnMut(&E, usize, u64, u64) -> Result<ChunkRereadAction, E>,
         mut visit: impl FnMut(&[u8], u64, u64) -> Result<(), E>,
     ) -> Result<(), E> {
-        debug_assert_ne!(chunk_len, 0);
+        debug_assert_ne!(read_chunk_len, 0);
+        debug_assert_ne!(align_bytes, 0);
         let icb = self.resolve_path(path).map_err(&map_error)?;
         let (entry, allocation) = self.load_file_for_read(icb, path).map_err(&map_error)?;
         let total = entry.information_length;
-        let mut done = 0;
-        while done < total {
+        let mut read_pos = 0u64;
+        let mut emitted = 0u64;
+        let mut pending = Vec::new();
+        // Hands a chunk to the visitor. When the visitor rejects the bytes and `on_reread`
+        // asks to retry, optionally reads away to bust the drive buffer, then reads the
+        // same range from the disc again and offers it once more.
+        let mut emit = |volume: &mut Self, data: &[u8], emitted: u64| -> Result<(), E> {
+            let Err(mut error) = visit(data, emitted, total) else {
+                return Ok(());
+            };
+            let start = emitted - data.len() as u64;
+            let mut attempt = 0;
+            loop {
+                let seek_away = match on_reread(&error, attempt, start, total)? {
+                    ChunkRereadAction::Stop => return Err(error),
+                    ChunkRereadAction::Retry { seek_away } => seek_away,
+                };
+                attempt += 1;
+                if let Some((away_offset, away_len)) = seek_away {
+                    let away_end = away_offset.saturating_add(away_len as u64).min(total);
+                    let mut away_pos = away_offset;
+                    while away_pos < away_end {
+                        let step = (away_end - away_pos).min(read_chunk_len as u64) as usize;
+                        match volume.read_allocation_range(&allocation, total, away_pos, step, None)
+                        {
+                            Ok(bytes) if !bytes.is_empty() => away_pos += bytes.len() as u64,
+                            Err(fatal) if fatal.is_fatal_transport() => {
+                                return Err(map_error(fatal));
+                            }
+                            Ok(_) | Err(_) => break,
+                        }
+                    }
+                }
+                let fresh =
+                    match volume.read_allocation_range(&allocation, total, start, data.len(), None)
+                    {
+                        Ok(bytes) if bytes.len() == data.len() => bytes,
+                        // A fatal session error supersedes the original chunk rejection.
+                        Err(fatal) if fatal.is_fatal_transport() => return Err(map_error(fatal)),
+                        _ => continue,
+                    };
+                match visit(&fresh, emitted, total) {
+                    Ok(()) => return Ok(()),
+                    Err(next) => error = next,
+                }
+            }
+        };
+        while read_pos < total {
             let bytes = self
-                .read_allocation_range(&allocation, total, done, chunk_len, None)
+                .read_allocation_range(&allocation, total, read_pos, read_chunk_len, None)
                 .map_err(&map_error)?;
-            done += bytes.len() as u64;
-            visit(&bytes, done, total)?;
+            if bytes.is_empty() {
+                break;
+            }
+            read_pos += bytes.len() as u64;
+            if pending.is_empty() && bytes.len().is_multiple_of(align_bytes) {
+                emitted += bytes.len() as u64;
+                emit(self, &bytes, emitted)?;
+                continue;
+            }
+            pending.extend_from_slice(&bytes);
+            let aligned_len = (pending.len() / align_bytes) * align_bytes;
+            if aligned_len > 0 {
+                emitted += aligned_len as u64;
+                emit(self, &pending[..aligned_len], emitted)?;
+                pending.drain(..aligned_len);
+            }
+        }
+        if !pending.is_empty() {
+            emitted += pending.len() as u64;
+            emit(self, &pending, emitted)?;
         }
         Ok(())
     }
@@ -762,29 +1067,13 @@ impl<R: SectorReader> UdfVolume<R> {
 
                     let recorded_end = local_end.min(ext.recorded_len);
                     if local_start < recorded_end {
-                        let first_blk = local_start / SECTOR_SIZE as u64;
-                        let last_blk = (recorded_end - 1) / SECTOR_SIZE as u64;
-                        for blk in first_blk..=last_blk {
-                            let lbn = ext
-                                .start_lbn
-                                .checked_add(u32::try_from(blk).map_err(|_| {
-                                    UdfError::InvalidExtent("extent block index overflow")
-                                })?)
-                                .ok_or(UdfError::InvalidExtent("extent LBN overflow"))?;
-                            let addr = LbAddr {
-                                logical_block_number: lbn,
-                                partition_reference_number: ext.partition_ref,
-                            };
-                            let (sector, _) = match pinned_source {
-                                Some(src) => self.read_partition_block(addr, src)?,
-                                None => self.read_partition_block_auto(addr)?,
-                            };
-                            let blk_start = blk * SECTOR_SIZE as u64;
-                            let blk_end = blk_start + SECTOR_SIZE as u64;
-                            let s_start = (local_start.max(blk_start) - blk_start) as usize;
-                            let s_end = (recorded_end.min(blk_end) - blk_start) as usize;
-                            out.extend_from_slice(&sector[s_start..s_end]);
-                        }
+                        self.read_recorded_extent_slice(
+                            ext,
+                            local_start,
+                            recorded_end,
+                            pinned_source,
+                            &mut out,
+                        )?;
                     }
                     if local_end > recorded_end {
                         let pad = (local_end - local_start.max(recorded_end)) as usize;
@@ -797,6 +1086,87 @@ impl<R: SectorReader> UdfVolume<R> {
                 Ok(out)
             }
         }
+    }
+
+    fn read_recorded_extent_slice(
+        &mut self,
+        ext: &DataExtent,
+        local_start: u64,
+        recorded_end: u64,
+        pinned_source: Option<MetadataSource>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), UdfError> {
+        let first_blk = local_start / SECTOR_SIZE as u64;
+        let last_blk = (recorded_end - 1) / SECTOR_SIZE as u64;
+        let physical = match self.partitions.get(usize::from(ext.partition_ref)) {
+            Some(ResolvedPartition::Physical {
+                start_lba,
+                length_sectors,
+            }) => Some((*start_lba, *length_sectors)),
+            _ => None,
+        };
+        if let Some((start_lba, length_sectors)) = physical {
+            let first_lbn = ext
+                .start_lbn
+                .checked_add(
+                    u32::try_from(first_blk)
+                        .map_err(|_| UdfError::InvalidExtent("extent block index overflow"))?,
+                )
+                .ok_or(UdfError::InvalidExtent("extent LBN overflow"))?;
+            let last_lbn = ext
+                .start_lbn
+                .checked_add(
+                    u32::try_from(last_blk)
+                        .map_err(|_| UdfError::InvalidExtent("extent block index overflow"))?,
+                )
+                .ok_or(UdfError::InvalidExtent("extent LBN overflow"))?;
+            if last_lbn >= length_sectors {
+                return Err(UdfError::InvalidExtent(
+                    "logical block number exceeds physical partition bounds",
+                ));
+            }
+            let block_count = u32::try_from(last_blk - first_blk + 1)
+                .map_err(|_| UdfError::InvalidExtent("extent block count overflow"))?;
+            let phys_lba = u64::from(start_lba) + u64::from(first_lbn);
+            let raw = self.reader.read_sectors(phys_lba, block_count)?;
+            let expected_bytes = (block_count as usize) * SECTOR_SIZE;
+            if raw.len() != expected_bytes {
+                return Err(UdfError::SectorRead {
+                    lba: phys_lba,
+                    reason: format!(
+                        "short multi-sector read: got {} bytes, expected {expected_bytes}",
+                        raw.len()
+                    ),
+                });
+            }
+            let trim_start = (local_start - first_blk * SECTOR_SIZE as u64) as usize;
+            let copy_len = (recorded_end - local_start) as usize;
+            out.extend_from_slice(&raw[trim_start..trim_start + copy_len]);
+            return Ok(());
+        }
+        for blk in first_blk..=last_blk {
+            let lbn = ext
+                .start_lbn
+                .checked_add(
+                    u32::try_from(blk)
+                        .map_err(|_| UdfError::InvalidExtent("extent block index overflow"))?,
+                )
+                .ok_or(UdfError::InvalidExtent("extent LBN overflow"))?;
+            let addr = LbAddr {
+                logical_block_number: lbn,
+                partition_reference_number: ext.partition_ref,
+            };
+            let (sector, _) = match pinned_source {
+                Some(src) => self.read_partition_block(addr, src)?,
+                None => self.read_partition_block_auto(addr)?,
+            };
+            let blk_start = blk * SECTOR_SIZE as u64;
+            let blk_end = blk_start + SECTOR_SIZE as u64;
+            let s_start = (local_start.max(blk_start) - blk_start) as usize;
+            let s_end = (recorded_end.min(blk_end) - blk_start) as usize;
+            out.extend_from_slice(&sector[s_start..s_end]);
+        }
+        Ok(())
     }
 
     fn read_partition_block_auto(
@@ -1138,6 +1508,7 @@ fn locate_avdp<R: SectorReader>(
             .and_then(|sec| parse_avdp(&sec, lba))
         {
             Ok(avdp) => return Ok((lba, avdp)),
+            Err(err) if err.is_fatal_transport() => return Err(err),
             Err(err) => last_err = err,
         }
     }
@@ -1360,4 +1731,78 @@ fn find_matching_fid<'a>(
     fids.iter()
         .filter(active)
         .find(|fid| fid.file_id.to_lowercase() == lowered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    struct CappedRead {
+        data: Vec<u8>,
+        pos: usize,
+        max_single_read: usize,
+        observed_lens: Vec<usize>,
+    }
+
+    impl Read for CappedRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.observed_lens.push(buf.len());
+            if buf.len() > self.max_single_read {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "single read exceeded raw device transfer cap",
+                ));
+            }
+            let remaining = self.data.len().saturating_sub(self.pos);
+            let n = buf.len().min(remaining);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_sectors_chunked_caps_each_read_on_large_transfers() {
+        // Regression: raw device reads >768 KiB must be split into <= cap_bytes
+        // syscalls so macOS /dev/rdiskN never rejects a 768 KiB read with EINVAL.
+        let total_sectors = 400usize; // 800 KiB > 768 KiB default stream chunk
+        let total_bytes = total_sectors * SECTOR_SIZE;
+        let data: Vec<u8> = (0..total_bytes)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 6)) & 0xFF) as u8)
+            .collect();
+        let cap_bytes = (DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS as usize) * SECTOR_SIZE;
+        let mut reader = CappedRead {
+            data: data.clone(),
+            pos: 0,
+            max_single_read: cap_bytes,
+            observed_lens: Vec::new(),
+        };
+        let mut out = vec![0u8; total_bytes];
+        read_sectors_chunked(
+            &mut reader,
+            0,
+            &mut out,
+            Some(DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS),
+        )
+        .expect("chunked read must stay within raw device cap");
+        assert_eq!(out, data);
+        assert!(reader.observed_lens.len() >= 7);
+        assert!(reader.observed_lens.iter().all(|&len| len <= cap_bytes));
+
+        // Without a cap, the same >768 KiB read would trip EINVAL on the capped device.
+        let mut uncapped_reader = CappedRead {
+            data,
+            pos: 0,
+            max_single_read: cap_bytes,
+            observed_lens: Vec::new(),
+        };
+        let mut uncapped_out = vec![0u8; total_bytes];
+        let err = read_sectors_chunked(&mut uncapped_reader, 0, &mut uncapped_out, None)
+            .expect_err("uncapped read must exceed cap and fail");
+        assert!(matches!(
+            err,
+            UdfError::Io { source, .. } if source.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
 }

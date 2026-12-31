@@ -1,8 +1,9 @@
 //! Standard capture is vendor-neutral. Opt-in direct fingerprinting cannot map or write.
 
 use super::{
-    check_cancel, failure, io_failure, open_error, AccessMode, CancelToken, DataTransfer,
-    EngineError, NativeScsiDevice, ScsiRequest, ScsiResponse, ScsiTransport, DISCOVERY_INQUIRY,
+    check_cancel, failure, io_failure, open_error, open_native_scsi_device, AccessMode,
+    CancelToken, DataTransfer, EngineError, ScsiRequest, ScsiResponse, ScsiTransport,
+    DISCOVERY_INQUIRY,
 };
 use serde::Serialize;
 use std::{
@@ -11,6 +12,7 @@ use std::{
     path::Path,
     time::Duration,
 };
+use uvrip_drive_init::scsi::has_benign_driver_status;
 
 const FIRMWARE_DATE: &[u8] = &[0x46, 2, 1, 0x0c, 0, 0, 0, 0, 28, 0];
 
@@ -52,7 +54,7 @@ fn field(bytes: &[u8]) -> String {
 fn valid(response: &ScsiResponse, requested: usize) -> bool {
     response.scsi_status == 0
         && response.host_status == 0
-        && response.driver_status == 0
+        && has_benign_driver_status(response)
         && response.transferred == response.data.len()
         && response.transferred.checked_add(response.residual) == Some(requested)
 }
@@ -163,7 +165,7 @@ pub(crate) fn run(
     stdout: &mut impl Write,
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
-    let report = collect(device, fingerprint, cancel, NativeScsiDevice::open)?;
+    let report = collect(device, fingerprint, cancel, open_native_scsi_device)?;
     let mut bytes = serde_json::to_vec_pretty(&report)
         .map_err(|_| failure("drive_capture_failed", "Could not encode the report."))?;
     bytes.push(b'\n');

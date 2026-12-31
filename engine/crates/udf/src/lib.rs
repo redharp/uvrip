@@ -9,7 +9,7 @@ pub mod descriptors;
 pub mod error;
 pub mod volume;
 
-pub use bdmv_source::{UdfAacsMetadata, UdfBdmvSource};
+pub use bdmv_source::{ChunkRereadPolicy, UdfAacsMetadata, UdfBdmvSource, BAD_DATA_REREAD_DELAYS};
 pub use descriptors::{
     decode_cs0_bytes, decode_cs0_dstring, descriptor_tag_checksum, expect_descriptor_tag,
     parse_aed, parse_avdp, parse_descriptor_tag, parse_extended_file_entry, parse_fid,
@@ -28,6 +28,6 @@ pub use descriptors::{
 };
 pub use error::UdfError;
 pub use volume::{
-    FileSectorReader, SectorReader, SliceSectorReader, TransportSectorReader, UdfDirEntry,
-    UdfFileMeta, UdfVolume,
+    ChunkRereadAction, FileSectorReader, SectorReader, SliceSectorReader, TransportSectorReader,
+    UdfDirEntry, UdfFileMeta, UdfVolume, DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS,
 };

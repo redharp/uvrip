@@ -360,6 +360,50 @@ fn rejected_keys_and_late_corruption_leave_the_input_unit_intact() {
 }
 
 #[test]
+fn keydb_handles_mac_line_endings_and_continuations() {
+    let id = [1; 20];
+    for newline in ["\r", "\r\n", "\n"] {
+        let text = format!(
+            "; header{newline}0x{} = Title \\{newline}| V | 0x{}",
+            hex(&id),
+            hex(&VOLUME),
+        );
+        let entry = keydb::keydb_entry(text.as_bytes(), &id, 1).unwrap();
+        assert_eq!(entry.volume, [VOLUME]);
+    }
+}
+
+#[test]
+fn keydb_skips_oversized_unrelated_rows_without_parsing_their_tails() {
+    let id = [1; 20];
+    let long = "x".repeat(128 * 1024);
+    let text = format!(
+        "0x{} = {long}0x{} = Ignore | V | wrong\n0x{} = Title | V | 0x{}\n;{long}",
+        hex(&[2; 20]),
+        hex(&id),
+        hex(&id),
+        hex(&VOLUME),
+    );
+    let entry = keydb::keydb_entry(text.as_bytes(), &id, 1).unwrap();
+    assert_eq!(entry.volume, [VOLUME]);
+}
+
+#[test]
+fn keydb_rejects_oversized_matching_rows_and_continuations() {
+    let id = [1; 20];
+    for separator in ["", "\\\r\n"] {
+        let text = format!(
+            "0x{} = Title {separator}{} | V | 0x{}",
+            hex(&id),
+            "x".repeat(64 * 1024),
+            hex(&VOLUME),
+        );
+        let error = keydb::keydb_entry(text.as_bytes(), &id, 1).err().unwrap();
+        assert_eq!(error.code, "keydb_invalid");
+    }
+}
+
+#[test]
 fn malformed_key_fields_and_stale_metadata_are_rejected() {
     let fixture = Fixture::new();
     let context = DiscKeyContext::open(&fixture.0, None).unwrap();
@@ -484,4 +528,67 @@ fn from_media_bytes_supports_aacs1_and_aacs2_and_enforces_bd_plus_and_digest() {
     let mut unit_b_enc = protect(clear, &UNIT_B);
     assert!(decryptor.clear_unit(&mut unit_b_enc, &cancel).unwrap());
     assert_eq!(unit_b_enc, clear);
+}
+
+#[test]
+fn resolve_clip_path_matches_case_insensitively_and_rejects_traversal_and_symlinks() {
+    // Regression: mounted discs on case-sensitive Linux filesystems may expose
+    // bdmv/stream/00001.M2TS or BDMV/STREAM/00001.M2TS while callers request
+    // BDMV/STREAM/00001.m2ts; traversal, absolute paths, and symlinks must still fail.
+    let fixture = Fixture::new();
+    let upper_clip = fixture.0.join("BDMV/STREAM/00001.M2TS");
+    fs::write(&upper_clip, clear_transport_unit()).unwrap();
+    let context = DiscKeyContext::open(&fixture.0, None).unwrap();
+    assert_eq!(
+        context
+            .resolve_clip_path(Path::new("BDMV/STREAM/00001.m2ts"))
+            .unwrap(),
+        upper_clip.canonicalize().unwrap()
+    );
+
+    // Lowercase directory tree + uppercase file extension.
+    let lower = Fixture::new();
+    fs::remove_dir_all(lower.0.join("BDMV")).unwrap();
+    fs::create_dir_all(lower.0.join("bdmv/stream")).unwrap();
+    let mixed_clip = lower.0.join("bdmv/stream/00001.M2TS");
+    fs::write(&mixed_clip, clear_transport_unit()).unwrap();
+    let lower_ctx = DiscKeyContext::open(&lower.0, None).unwrap();
+    assert_eq!(
+        lower_ctx
+            .resolve_clip_path(Path::new("BDMV/STREAM/00001.m2ts"))
+            .unwrap(),
+        mixed_clip.canonicalize().unwrap()
+    );
+
+    // Reject traversal, absolute paths, wrong directory depth, and non-M2TS files.
+    for bad in [
+        Path::new("BDMV/STREAM/../STREAM/00001.m2ts"),
+        Path::new("../00001.m2ts"),
+        Path::new("BDMV/STREAM/sub/00001.m2ts"),
+        Path::new("BDMV/STREAM/00001.clpi"),
+        Path::new("STREAM/00001.m2ts"),
+        upper_clip.as_path(),
+    ] {
+        assert_eq!(
+            context.resolve_clip_path(bad).unwrap_err().code,
+            "source_io",
+            "expected source_io rejection for {}",
+            bad.display()
+        );
+    }
+
+    // Symlink clip inside STREAM must be rejected even when pointing to a valid file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = fixture.0.join("outside.m2ts");
+        fs::write(&outside, clear_transport_unit()).unwrap();
+        let link = fixture.0.join("BDMV/STREAM/00009.m2ts");
+        symlink(&outside, &link).unwrap();
+        assert!(
+            context
+                .resolve_clip_path(Path::new("BDMV/STREAM/00009.m2ts"))
+                .is_err()
+        );
+    }
 }

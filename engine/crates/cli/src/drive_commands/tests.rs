@@ -1000,4 +1000,117 @@ fn lg_oem_asus_bw16d1ht_and_hp_bu40n_dispatch_to_lg_while_non_catalog_asus_rejec
     assert_eq!(commands, [0x12]);
 }
 
+#[test]
+fn parse_trims_device_whitespace_consistently_with_other_commands() {
+    let parsed = parse_options(&["--device", "  /dev/sr0  ", "--json"], false).unwrap();
+    assert_eq!(parsed.device, "/dev/sr0");
+    let inline = parse_options(&["--device=  /dev/disk4  "], true).unwrap();
+    assert_eq!(inline.device, "/dev/disk4");
+}
+
+#[test]
+fn generic_36_byte_optical_inquiry_skips_auto_prepare_while_truncated_lg_still_rejects() {
+    let mut generic_inquiry = vec![0u8; 36];
+    generic_inquiry[0] = 5;
+    generic_inquiry[4] = 31;
+    generic_inquiry[8..16].copy_from_slice(b"MATSHITA");
+    generic_inquiry[16..32].copy_from_slice(b"BD-MLT UJ260AF  ");
+    generic_inquiry[32..36].copy_from_slice(b"1.00");
+    let generic_resp = ScsiResponse {
+        transferred: 36,
+        residual: 60,
+        data: generic_inquiry,
+        ..good_response(Vec::new())
+    };
+    let mut commands = Vec::new();
+    let prepared = prepare_connected_drive(
+        &mut Replay {
+            commands: &mut commands,
+            responses: [Ok(generic_resp)].into(),
+        },
+        &CancelToken::new(),
+    )
+    .expect("generic 36-byte optical INQUIRY must return Ok(false) instead of aborting rip");
+    assert!(!prepared);
+    assert_eq!(commands, [0x12]);
+
+    // A truncated 36-byte INQUIRY from a known LG vendor prefix must still be rejected as an
+    // incomplete completion rather than silently treated as unsupported.
+    let [mut lg_short, _] = bp60_identity();
+    lg_short.data.truncate(36);
+    lg_short.transferred = 36;
+    lg_short.residual = 60;
+    commands.clear();
+    let err = prepare_connected_drive(
+        &mut Replay {
+            commands: &mut commands,
+            responses: [Ok(lg_short)].into(),
+        },
+        &CancelToken::new(),
+    )
+    .expect_err("truncated LG INQUIRY must still fail completion check");
+    assert_eq!(err.error_code(), "drive_completion_rejected");
+}
+
+#[test]
+fn discover_identity_and_capture_accept_benign_driver_sense_and_reject_error_sense() {
+    let make_inquiry_with_sense = |sense_key: u8| {
+        let [mut inquiry, _] = bp60_identity();
+        inquiry.driver_status = 0x08;
+        inquiry.sense = vec![
+            0x70, 0, sense_key, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        inquiry
+    };
+
+    let mut commands = Vec::new();
+    let mut output = Vec::new();
+    let [plain_inquiry, date] = bp60_identity();
+    run_with(
+        &check_options(),
+        &mut output,
+        &CancelToken::new(),
+        |_, _| {
+            Ok(Replay {
+                commands: &mut commands,
+                responses: [
+                    Ok(make_inquiry_with_sense(0x01)),
+                    Ok(plain_inquiry),
+                    Ok(date),
+                ]
+                .into(),
+            })
+        },
+    )
+    .expect("benign DRIVER_SENSE (0x08) with recovered sense must succeed");
+
+    // Capture must also accept benign DRIVER_SENSE (0x08).
+    commands.clear();
+    let [_, date2] = bp60_identity();
+    let report = capture::collect("/dev/sr0", false, &CancelToken::new(), |_, _| {
+        Ok(Replay {
+            commands: &mut commands,
+            responses: [Ok(make_inquiry_with_sense(0x01)), Ok(date2)].into(),
+        })
+    })
+    .expect("capture-drive must accept benign DRIVER_SENSE");
+    assert_eq!(serde_json::to_value(report).unwrap()["vendor"], "HL-DT-ST");
+
+    // DRIVER_SENSE (0x08) with an error sense key (0x05 Illegal Request) must be rejected.
+    commands.clear();
+    let err = run_with(
+        &check_options(),
+        &mut Vec::new(),
+        &CancelToken::new(),
+        |_, _| {
+            Ok(Replay {
+                commands: &mut commands,
+                responses: [Ok(make_inquiry_with_sense(0x05))].into(),
+            })
+        },
+    )
+    .expect_err("DRIVER_SENSE with Illegal Request must fail");
+    assert_eq!(err.error_code(), "drive_completion_rejected");
+}
+
 mod pioneer;

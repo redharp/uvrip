@@ -285,6 +285,7 @@ version = "0.1.0"
 dependencies = [
  "uvrip-crypto",
  "uvrip-diag",
+ "uvrip-transport",
 ]
 
 [[package]]
@@ -333,6 +334,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "uvrip-drive-init",
+ "uvrip-transport",
 ]
 
 [[package]]
@@ -354,6 +356,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "uvrip-diag",
  "uvrip-testgen",
 ]
 

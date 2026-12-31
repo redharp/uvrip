@@ -457,13 +457,7 @@ fn command<T: ScsiTransport>(
             error: PioneerReadError::Failed(format!("{step} transport error: {e}")),
             can_restore_speed: false,
         })?;
-    if r.scsi_status != 0
-        || r.host_status != 0
-        || r.driver_status != 0
-        || r.residual != 0
-        || r.transferred != n
-        || r.data.len() != received
-    {
+    if !good(&r, n, received) {
         let opcode = cdb.first().copied().unwrap_or(0);
         let detail = ScsiCompletionDetail::from_response(&r);
         return Err(StepFailure {
@@ -920,5 +914,43 @@ mod tests {
             transport.sent[1],
             [0x3c, 0x02, 0x93, 0x3c, 0x4e, 0x10, 0, 0, 112, 0]
         );
+    }
+
+    #[test]
+    fn read_setup_command_accepts_linux_benign_driver_sense_and_rejects_error_sense() {
+        // Regression: Linux SG_IO can report DRIVER_SENSE (0x08) on GOOD completions
+        // with recovered-error (0x01) autosense during Pioneer FUA refresh reads.
+        let mut recovered = good(vec![0; 2048], 2048);
+        recovered.driver_status = 0x08;
+        recovered.sense = fixed_sense(0x01, 0x17, 0x01, 10);
+        let mut transport = ScriptedTransport::new(vec![Ok(recovered)]);
+        let data = command(
+            &mut transport,
+            &AtomicBool::new(false),
+            "refresh_read(lba=0)",
+            &read_sector_cdb(0),
+            DataTransfer::Read(2048),
+        )
+        .map_err(|failure| failure.error)
+        .expect("benign DRIVER_SENSE with recovered error must pass");
+        assert_eq!(data.len(), 2048);
+
+        for bad_sense in [vec![], fixed_sense(0x05, 0x24, 0x00, 10)] {
+            let mut rejected = good(vec![0; 2048], 2048);
+            rejected.driver_status = 0x08;
+            rejected.sense = bad_sense;
+            let mut transport = ScriptedTransport::new(vec![Ok(rejected)]);
+            assert!(
+                command(
+                    &mut transport,
+                    &AtomicBool::new(false),
+                    "refresh_read(lba=0)",
+                    &read_sector_cdb(0),
+                    DataTransfer::Read(2048),
+                )
+                .is_err(),
+                "DRIVER_SENSE with empty or error sense must fail"
+            );
+        }
     }
 }
