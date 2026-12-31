@@ -14,9 +14,11 @@ pub mod protocol;
 mod rip_source;
 mod terminal;
 
+use std::ffi::OsString;
 use std::io::Write;
 
 use uvrip_domain::TrackSelectionPolicy;
+use uvrip_transport::ReadProfile;
 
 use crate::args::{parse_args, Command};
 use crate::diagnostics::Recorder;
@@ -36,7 +38,7 @@ pub fn execute_command<B, W, E>(
     cancel: &CancelToken,
 ) -> i32
 where
-    B: EngineBackend,
+    B: EngineBackend + Sync,
     W: Write,
     E: Write,
 {
@@ -63,14 +65,14 @@ pub fn execute_command_with_diagnostics<B, W, E>(
     diagnostics: diagnostics::Options,
 ) -> i32
 where
-    B: EngineBackend,
+    B: EngineBackend + Sync,
     W: Write,
     E: Write,
 {
     execute(command, backend, stdout, stderr, cancel, diagnostics, None)
 }
 
-fn execute<B: EngineBackend, W: Write, E: Write>(
+fn execute<B: EngineBackend + Sync, W: Write, E: Write>(
     command: Command,
     backend: &B,
     stdout: &mut W,
@@ -141,8 +143,9 @@ fn execute<B: EngineBackend, W: Write, E: Write>(
             languages,
             audio_pids,
             subtitle_pids,
+            read_profile,
             ..
-        } => {
+        } => resolve_rip_read_profile(read_profile).and_then(|resolved_profile| {
             let request = RipRequest {
                 device,
                 title_index: title,
@@ -153,9 +156,10 @@ fn execute<B: EngineBackend, W: Write, E: Write>(
                 track_policy: TrackSelectionPolicy::from_flags(audio, subtitles, &languages),
                 audio_pids,
                 subtitle_pids,
+                read_profile: resolved_profile,
             };
             run_rip(backend, &request, cancel, recorder, stdout, terminal)
-        }
+        }),
         Command::Compatibility { device, .. } => {
             run_compatibility(backend, &device, stdout, terminal)
         }
@@ -233,7 +237,7 @@ pub fn run_cli<B, W, E>(
     cancel: &CancelToken,
 ) -> i32
 where
-    B: EngineBackend,
+    B: EngineBackend + Sync,
     W: Write,
     E: Write,
 {
@@ -261,9 +265,78 @@ pub fn run_process(raw_args: &[String], watch_stdin: impl FnOnce(&CancelToken)) 
     code
 }
 
+/// Runs the standalone binary from OS arguments without panicking on non-UTF-8
+/// entries, returning a clean invalid-arguments exit code instead.
+pub fn run_process_os(raw_args: &[OsString], watch_stdin: impl FnOnce(&CancelToken)) -> i32 {
+    let terminal = Terminal::detect();
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr();
+    let code = run_os(
+        raw_args,
+        &local_backend::HybridBackend::default(),
+        &mut stdout,
+        &mut stderr,
+        &CancelToken::new(),
+        terminal,
+        watch_stdin,
+    );
+    let _ = stdout.flush();
+    let _ = stderr.flush();
+    code
+}
+
+fn decode_os_args(raw_args: &[OsString]) -> Result<Vec<String>, EngineError> {
+    raw_args
+        .iter()
+        .map(|arg| {
+            arg.to_str().map(str::to_owned).ok_or_else(|| {
+                EngineError::InvalidArguments(
+                    "command-line arguments must be valid UTF-8".to_owned(),
+                )
+            })
+        })
+        .collect()
+}
+
+fn run_os(
+    raw_args: &[OsString],
+    backend: &(impl EngineBackend + Sync),
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    cancel: &CancelToken,
+    terminal: Option<Terminal>,
+    watch_stdin: impl FnOnce(&CancelToken),
+) -> i32 {
+    match decode_os_args(raw_args) {
+        Ok(args) => run(
+            &args,
+            backend,
+            stdout,
+            stderr,
+            cancel,
+            terminal,
+            watch_stdin,
+        ),
+        Err(err) => {
+            let machine_mode = raw_args.iter().any(|arg| {
+                arg.to_str().is_some_and(|s| {
+                    matches!(s, "--json" | "--log-frames" | "--cancel-on-stdin-eof")
+                })
+            });
+            if let Some(term) = terminal.filter(|_| !machine_mode) {
+                term.error(stderr, &err, None);
+            } else {
+                let _ = writeln!(stderr, "{err}");
+            }
+            let _ = stderr.flush();
+            err.exit_code()
+        }
+    }
+}
+
 fn run(
     raw_args: &[String],
-    backend: &impl EngineBackend,
+    backend: &(impl EngineBackend + Sync),
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     cancel: &CancelToken,
@@ -373,7 +446,33 @@ fn run_scan<B: EngineBackend, W: Write>(
     Ok(())
 }
 
-fn run_rip<B: EngineBackend, W: Write>(
+fn resolve_rip_read_profile(
+    explicit: Option<ReadProfile>,
+) -> Result<Option<ReadProfile>, EngineError> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    match std::env::var("UVRIP_READ_PROFILE") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                ReadProfile::from_spec(trimmed).map(Some).map_err(|err| {
+                    EngineError::InvalidArguments(format!(
+                        "invalid UVRIP_READ_PROFILE '{trimmed}': {err}"
+                    ))
+                })
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(EngineError::InvalidArguments(
+            "UVRIP_READ_PROFILE must be valid UTF-8".to_string(),
+        )),
+    }
+}
+
+fn run_rip<B: EngineBackend + Sync, W: Write>(
     backend: &B,
     request: &RipRequest,
     cancel: &CancelToken,
@@ -389,14 +488,66 @@ fn run_rip<B: EngineBackend, W: Write>(
         return terminal::print(stdout, &display::rip(&path, t.color, t.width, simulated));
     }
     let mut writer = NdjsonWriter::new(stdout);
-    let output_path = backend.rip(request, cancel, &mut |frame| {
-        recorder.note_progress(&frame);
-        write_log_frames(&mut writer, recorder)?;
-        writer.write_frame(&frame).map(|_| ())
-    })?;
+    let output_path = if recorder.streams_frames() {
+        stream_rip(backend, request, cancel, recorder, &mut writer)?
+    } else {
+        backend.rip(request, cancel, &mut |frame| {
+            recorder.note_progress(&frame);
+            writer.write_frame(&frame).map(|_| ())
+        })?
+    };
     write_log_frames(&mut writer, recorder)?;
-    writer.write_frame(&RipResultFrame::new(output_path.to_string_lossy()))?;
+    writer.write_frame(
+        &RipResultFrame::new(output_path.to_string_lossy()).with_read_profile(request.read_profile),
+    )?;
     Ok(())
+}
+
+// Progress callbacks stop while the drive retries a sector. Keep a single
+// writer draining live events even then, without inventing progress samples.
+fn stream_rip<B: EngineBackend + Sync, W: Write>(
+    backend: &B,
+    request: &RipRequest,
+    cancel: &CancelToken,
+    recorder: &Recorder,
+    writer: &mut NdjsonWriter<W>,
+) -> Result<std::path::PathBuf, EngineError> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let sink = uvrip_diag::current();
+    std::thread::scope(|scope| {
+        let (tx, rx) = sync_channel(0);
+        let (ack, written) = sync_channel(0);
+        let worker = scope.spawn(move || {
+            let _guard = sink.map(uvrip_diag::install);
+            backend.rip(request, cancel, &mut |frame| {
+                let closed = || ProtocolError::Io(std::io::ErrorKind::BrokenPipe.into());
+                tx.send(frame).map_err(|_| closed())?;
+                written.recv().map_err(|_| closed())?
+            })
+        });
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(frame) => {
+                    recorder.note_progress(&frame);
+                    let result = write_log_frames(writer, recorder)
+                        .and_then(|()| writer.write_frame(&frame).map(|_| ()));
+                    if ack.send(result).is_err() {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Err(error) = write_log_frames(writer, recorder) {
+                        cancel.cancel();
+                        return Err(error.into());
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 fn run_compatibility<B: EngineBackend, W: Write>(
@@ -414,16 +565,20 @@ fn run_compatibility<B: EngineBackend, W: Write>(
     Ok(())
 }
 
+fn map_eject_error(device: &str, error: &std::io::Error) -> EngineError {
+    let message = format!("Could not eject {device}: {error}");
+    match error.kind() {
+        std::io::ErrorKind::InvalidInput => EngineError::InvalidArguments(message),
+        std::io::ErrorKind::NotFound => EngineError::NoDisc(message),
+        std::io::ErrorKind::WouldBlock => EngineError::DriveBusy(message),
+        std::io::ErrorKind::PermissionDenied => EngineError::DeviceAccessDenied(message),
+        _ => EngineError::ReadError(message),
+    }
+}
+
 fn run_eject<W: Write>(device: &str, json: bool, stdout: &mut W) -> Result<(), EngineError> {
-    uvrip_scsi::eject_media(device).map_err(|error| {
-        let message = format!("Could not eject {device}: {error}");
-        match error.kind() {
-            std::io::ErrorKind::InvalidInput => EngineError::InvalidArguments(message),
-            std::io::ErrorKind::WouldBlock => EngineError::DriveBusy(message),
-            std::io::ErrorKind::PermissionDenied => EngineError::DeviceAccessDenied(message),
-            _ => EngineError::ReadError(message),
-        }
-    })?;
+    let device = device.trim();
+    uvrip_scsi::eject_media(device).map_err(|error| map_eject_error(device, &error))?;
     if json {
         let mut writer = NdjsonWriter::new(stdout);
         writer.write_frame(&serde_json::json!({ "device": device, "ejected": true }))?;
@@ -475,5 +630,62 @@ fn run_verify_mkv<W: Write>(
             "MKV verification failed with {} issue(s)",
             report.issues.len()
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn map_eject_error_maps_missing_busy_denied_and_invalid_consistently() {
+        assert!(matches!(
+            map_eject_error("/dev/sr99", &io::ErrorKind::NotFound.into()),
+            EngineError::NoDisc(_)
+        ));
+        assert_eq!(
+            map_eject_error("/dev/sr99", &io::ErrorKind::NotFound.into()).exit_code(),
+            11
+        );
+        assert!(matches!(
+            map_eject_error("/dev/sr0", &io::ErrorKind::WouldBlock.into()),
+            EngineError::DriveBusy(_)
+        ));
+        assert!(matches!(
+            map_eject_error("/dev/sr0", &io::ErrorKind::PermissionDenied.into()),
+            EngineError::DeviceAccessDenied(_)
+        ));
+        assert!(matches!(
+            map_eject_error("bad", &io::ErrorKind::InvalidInput.into()),
+            EngineError::InvalidArguments(_)
+        ));
+        assert!(matches!(
+            map_eject_error("/dev/sr0", &io::Error::other("io failure")),
+            EngineError::ReadError(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_os_rejects_non_utf8_arguments_with_exit_code_2_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_arg = OsString::from_vec(b"/mnt/disc-\xff".to_vec());
+        let args = vec![OsString::from("scan"), OsString::from("--device"), bad_arg];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_os(
+            &args,
+            &crate::protocol::MockBackend::default(),
+            &mut stdout,
+            &mut stderr,
+            &CancelToken::new(),
+            None,
+            |_| {},
+        );
+        assert_eq!(code, 2);
+        assert_eq!(stdout, [] as [u8; 0]);
+        assert!(String::from_utf8_lossy(&stderr).contains("UTF-8"));
     }
 }

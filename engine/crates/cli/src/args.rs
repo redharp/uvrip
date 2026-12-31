@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use uvrip_domain::{parse_languages_csv, AudioMode, SubtitleMode};
+use uvrip_transport::{ReadCommand, ReadProfile};
 
 use crate::protocol::EngineError;
 
@@ -43,6 +44,7 @@ pub enum Command {
         languages: String,
         audio_pids: Option<BTreeSet<u16>>,
         subtitle_pids: Option<BTreeSet<u16>>,
+        read_profile: Option<ReadProfile>,
         cancel_on_stdin_eof: bool,
     },
     Compatibility {
@@ -280,6 +282,7 @@ fn parse_rip(args: &[String]) -> Result<Command, EngineError> {
     let mut languages = "eng".to_string();
     let mut audio_pids = None;
     let mut subtitle_pids = None;
+    let mut read_profile_flags = ReadProfileFlags::default();
     let mut cancel_on_stdin_eof = false;
 
     let mut iter = args.iter();
@@ -289,12 +292,8 @@ fn parse_rip(args: &[String]) -> Result<Command, EngineError> {
             "--json" if inline.is_none() => json = true,
             "--cancel-on-stdin-eof" if inline.is_none() => cancel_on_stdin_eof = true,
             "-h" | "--help" if inline.is_none() => return Ok(Command::CommandHelp("rip")),
-            "--device" => {
-                device = Some(take_value(flag, inline, &mut iter)?.to_string());
-            }
-            "--title" => {
-                title = Some(parse_title_index(take_value(flag, inline, &mut iter)?)?);
-            }
+            "--device" => device = Some(take_value(flag, inline, &mut iter)?.to_string()),
+            "--title" => title = Some(parse_title_index(take_value(flag, inline, &mut iter)?)?),
             "--output" => {
                 output = Some(parse_output_dir(take_value(flag, inline, &mut iter)?)?);
             }
@@ -321,9 +320,7 @@ fn parse_rip(args: &[String]) -> Result<Command, EngineError> {
                 subtitles = SubtitleMode::from_str(raw_mode)
                     .map_err(|err| EngineError::InvalidArguments(err.to_string()))?;
             }
-            "--languages" => {
-                languages = parse_languages(take_value(flag, inline, &mut iter)?)?;
-            }
+            "--languages" => languages = parse_languages(take_value(flag, inline, &mut iter)?)?,
             "--audio-pids" | "--subtitle-pids" => {
                 let slot = if flag == "--audio-pids" {
                     &mut audio_pids
@@ -332,6 +329,9 @@ fn parse_rip(args: &[String]) -> Result<Command, EngineError> {
                 };
                 let value = take_value(flag, inline, &mut iter)?;
                 *slot = Some(parse_pid_list(flag, value, slot.is_some())?);
+            }
+            "--read-profile" | "--read-command" | "--read-chunk-sectors" => {
+                read_profile_flags.parse_flag(flag, take_value(flag, inline, &mut iter)?)?;
             }
             _ => {
                 return Err(EngineError::InvalidArguments(format!(
@@ -353,6 +353,7 @@ fn parse_rip(args: &[String]) -> Result<Command, EngineError> {
             "--playlist requires --expected-selection from the same scan".to_owned(),
         ));
     }
+    let read_profile = read_profile_flags.resolve()?;
 
     Ok(Command::Rip {
         json,
@@ -367,8 +368,96 @@ fn parse_rip(args: &[String]) -> Result<Command, EngineError> {
         languages,
         audio_pids,
         subtitle_pids,
+        read_profile,
         cancel_on_stdin_eof,
     })
+}
+
+#[derive(Default)]
+struct ReadProfileFlags {
+    spec: Option<String>,
+    command: Option<ReadCommand>,
+    chunk_sectors: Option<u32>,
+}
+
+impl ReadProfileFlags {
+    fn parse_flag(&mut self, flag: &str, value: &str) -> Result<(), EngineError> {
+        match flag {
+            "--read-profile" => {
+                if self.spec.is_some() || value.trim().is_empty() {
+                    return Err(EngineError::InvalidArguments(
+                        "provide at most one nonempty --read-profile value".to_string(),
+                    ));
+                }
+                self.spec = Some(value.to_string());
+            }
+            "--read-command" => {
+                if self.command.is_some() {
+                    return Err(EngineError::InvalidArguments(
+                        "provide --read-command at most once".to_string(),
+                    ));
+                }
+                self.command = Some(ReadCommand::from_str(value).map_err(|err| {
+                    EngineError::InvalidArguments(format!("invalid --read-command: {err}"))
+                })?);
+            }
+            "--read-chunk-sectors" => {
+                self.chunk_sectors = Some(parse_read_chunk_sectors(
+                    value,
+                    self.chunk_sectors.is_some(),
+                )?);
+            }
+            _ => unreachable!("unexpected read profile flag {flag}"),
+        }
+        Ok(())
+    }
+
+    fn resolve(self) -> Result<Option<ReadProfile>, EngineError> {
+        if let Some(spec) = self.spec {
+            if self.command.is_some() || self.chunk_sectors.is_some() {
+                return Err(EngineError::InvalidArguments(
+                    "--read-profile cannot be combined with --read-command or --read-chunk-sectors"
+                        .to_string(),
+                ));
+            }
+            return ReadProfile::from_spec(&spec).map(Some).map_err(|err| {
+                EngineError::InvalidArguments(format!("invalid --read-profile '{spec}': {err}"))
+            });
+        }
+        if self.command.is_some() || self.chunk_sectors.is_some() {
+            let defaults = ReadProfile::default();
+            return ReadProfile::new(
+                self.command.unwrap_or(defaults.command),
+                self.chunk_sectors.unwrap_or(defaults.chunk_sectors()),
+            )
+            .map(Some)
+            .map_err(|err| EngineError::InvalidArguments(err.to_string()));
+        }
+        Ok(None)
+    }
+}
+
+fn parse_read_chunk_sectors(value: &str, repeated: bool) -> Result<u32, EngineError> {
+    if repeated {
+        return Err(EngineError::InvalidArguments(
+            "provide --read-chunk-sectors at most once".to_string(),
+        ));
+    }
+    let parsed = value.parse::<u32>().map_err(|_| {
+        EngineError::InvalidArguments(format!(
+            "invalid --read-chunk-sectors value '{value}' (expected integer in {}..={})",
+            ReadProfile::MIN_CHUNK_SECTORS,
+            ReadProfile::MAX_CHUNK_SECTORS
+        ))
+    })?;
+    if !(ReadProfile::MIN_CHUNK_SECTORS..=ReadProfile::MAX_CHUNK_SECTORS).contains(&parsed) {
+        return Err(EngineError::InvalidArguments(format!(
+            "invalid --read-chunk-sectors value '{parsed}' (expected integer in {}..={})",
+            ReadProfile::MIN_CHUNK_SECTORS,
+            ReadProfile::MAX_CHUNK_SECTORS
+        )));
+    }
+    Ok(parsed)
 }
 
 fn parse_output_dir(value: &str) -> Result<PathBuf, EngineError> {

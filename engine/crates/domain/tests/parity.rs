@@ -626,6 +626,45 @@ fn disc_hashes_match_frozen_vectors_and_are_order_and_path_prefix_invariant() {
 }
 
 #[test]
+fn matrix256_normalizes_windows_separators_before_sorting_and_hashing() {
+    // Regression: Windows callers supplying backslash paths must match Unix forward-slash
+    // digests, including when '/' vs '\' would otherwise invert lexicographic sort order
+    // against siblings like 'BDMV2/...' ('/' = 0x2F < '2' = 0x32 < '\' = 0x5C).
+    assert_eq!(
+        matrix256(&[(r"BDMV\STREAM\00001.m2ts", 1_024_000)]),
+        matrix256(&[("BDMV/STREAM/00001.m2ts", 1_024_000)])
+    );
+
+    let unix_entries = [
+        ("BDMV/STREAM/00001.m2ts", 1_024_000),
+        ("BDMV2/index.bdmv", 120),
+        ("BDMV/index.bdmv", 120),
+    ];
+    let windows_entries = [
+        (r"BDMV\STREAM\00001.m2ts", 1_024_000),
+        (r"BDMV2\index.bdmv", 120),
+        (r"BDMV\index.bdmv", 120),
+    ];
+    assert_eq!(matrix256(&windows_entries), matrix256(&unix_entries));
+
+    let fixture = load_fixture();
+    let win_fixture_owned: Vec<(String, u64)> = fixture
+        .disc_hashes
+        .matrix256_entries
+        .iter()
+        .map(|(p, s)| (p.replace('/', "\\"), *s))
+        .collect();
+    let win_fixture_refs: Vec<(&str, u64)> = win_fixture_owned
+        .iter()
+        .map(|(p, s)| (p.as_str(), *s))
+        .collect();
+    assert_eq!(
+        matrix256(&win_fixture_refs),
+        fixture.disc_hashes.expected_matrix256
+    );
+}
+
+#[test]
 fn json_wire_field_names_match_uvrip_v041_contract() {
     // Regression: catches serde rename drift against UVRIP CommandRipperBackend field names.
     let drive = DriveInfo {

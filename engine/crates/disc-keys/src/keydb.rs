@@ -10,6 +10,10 @@ use uvrip_crypto::Aes128;
 
 const MAX_KEYDB_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_KEYDB_ROW: usize = 64 * 1024;
+const FILE_TOO_LARGE: Error = fail(
+    "keydb_invalid",
+    "local KEYDB exceeds the 128 MiB file limit",
+);
 
 #[derive(Default)]
 pub(crate) struct Entry {
@@ -23,14 +27,13 @@ const fn fail(code: &'static str, message: &'static str) -> Error {
 
 pub(crate) fn load(path: &Path, disc_id: &[u8; 20], unit_count: usize) -> Result<Entry> {
     let check_file = |metadata: fs::Metadata| {
-        if metadata.is_file() && metadata.len() <= MAX_KEYDB_BYTES {
-            Ok(())
-        } else {
-            Err(fail(
-                "keydb_invalid",
-                "local KEYDB must be a regular file within the size limit",
-            ))
+        if !metadata.is_file() {
+            return Err(fail("keydb_invalid", "local KEYDB must be a regular file"));
         }
+        if metadata.len() > MAX_KEYDB_BYTES {
+            return Err(FILE_TOO_LARGE);
+        }
+        Ok(())
     };
     check_file(
         fs::metadata(path)
@@ -134,6 +137,35 @@ fn collect_fields(fields: &[u8], count: usize, entry: &mut Entry) -> Result<()> 
     Ok(())
 }
 
+// Drain the whole physical line, but retain only a bounded prefix for matching.
+// Count discarded bytes and line endings against the file limit.
+fn read_keydb_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<usize> {
+    line.clear();
+    let mut read = 0;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(read);
+        }
+        let len = buf
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .unwrap_or(buf.len());
+        let keep = len.min(MAX_KEYDB_ROW + 1 - line.len());
+        line.extend_from_slice(&buf[..keep]);
+        read += len;
+        if let Some(&ending) = buf.get(len) {
+            reader.consume(len + 1);
+            if ending == b'\r' && reader.fill_buf()?.first() == Some(&b'\n') {
+                reader.consume(1);
+                read += 1;
+            }
+            return Ok(read + 1);
+        }
+        reader.consume(len);
+    }
+}
+
 pub(crate) fn keydb_entry(reader: impl Read, disc_id: &[u8; 20], count: usize) -> Result<Entry> {
     let mut reader = BufReader::new(reader.take(MAX_KEYDB_BYTES + 1));
     let mut pending = Vec::new();
@@ -142,28 +174,22 @@ pub(crate) fn keydb_entry(reader: impl Read, disc_id: &[u8; 20], count: usize) -
     let mut total = 0;
     let mut matched = false;
     loop {
-        line.clear();
-        let read = reader
-            .by_ref()
-            .take(MAX_KEYDB_ROW as u64 + 1)
-            .read_until(b'\n', &mut line)
+        let read = read_keydb_line(&mut reader, &mut line)
             .map_err(|_| fail("keydb_invalid", "cannot read the local KEYDB file"))?;
         if read == 0 {
             break;
         }
         total += read as u64;
-        if total > MAX_KEYDB_BYTES || read > MAX_KEYDB_ROW {
-            return Err(fail(
-                "keydb_invalid",
-                "local KEYDB exceeds file or line bounds",
-            ));
+        if total > MAX_KEYDB_BYTES {
+            return Err(FILE_TOO_LARGE);
         }
+        let oversized = line.len() > MAX_KEYDB_ROW;
         let line = line.trim_ascii();
         let (fragment, continues) = match line.strip_suffix(b"\\") {
             Some(fragment) => (fragment, true),
             None => (line, false),
         };
-        if pending.is_empty() {
+        let fields = if pending.is_empty() {
             let fragment = fragment.strip_prefix(b"\xef\xbb\xbf").unwrap_or(fragment);
             let Some((id, fields)) = separate(fragment, b'=') else {
                 continue;
@@ -172,13 +198,17 @@ pub(crate) fn keydb_entry(reader: impl Read, disc_id: &[u8; 20], count: usize) -
                 continue;
             }
             matched = true;
-            pending.extend_from_slice(fields);
+            fields
         } else {
-            if pending.len() + fragment.len() > MAX_KEYDB_ROW {
-                return Err(fail("keydb_invalid", "local KEYDB entry is too long"));
-            }
-            pending.extend_from_slice(fragment);
+            fragment
+        };
+        if oversized || pending.len() + fields.len() > MAX_KEYDB_ROW {
+            return Err(fail(
+                "keydb_invalid",
+                "matching local KEYDB entry exceeds the 64 KiB limit",
+            ));
         }
+        pending.extend_from_slice(fields);
         if !continues {
             collect_fields(&pending, count, &mut entry)?;
             pending.clear();

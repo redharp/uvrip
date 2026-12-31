@@ -21,10 +21,10 @@ use super::storage::{
 };
 use super::*;
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -36,7 +36,7 @@ impl TempDir {
         Self(path)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -47,7 +47,7 @@ impl Drop for TempDir {
     }
 }
 
-fn build_two_clip_mpls(clip_a: &str, clip_b: &str) -> Vec<u8> {
+pub(super) fn build_two_clip_mpls(clip_a: &str, clip_b: &str) -> Vec<u8> {
     encode_mpls(&MplsSpec {
         play_items: vec![
             PlayItemSpec {
@@ -331,6 +331,7 @@ fn scanned_rip_preflight_reads_only_the_chosen_playlist_and_rechecks_size() {
         track_policy: TrackSelectionPolicy::default(),
         audio_pids: None,
         subtitle_pids: None,
+        read_profile: None,
     };
     fs::write(
         disc.path().join("BDMV/STREAM/00001.m2ts"),
@@ -366,6 +367,7 @@ fn rip_enforces_drive_lease_and_unlinks_partial_on_mux_error() {
         track_policy: TrackSelectionPolicy::default(),
         audio_pids: None,
         subtitle_pids: None,
+        read_profile: None,
     };
     let cancel = CancelToken::new();
     let mut noop_progress = |_frame: ProgressFrame| Ok(());
@@ -425,6 +427,7 @@ fn rip_capacity_preflight_allows_non_el_1x_without_requiring_scratch_space() {
         track_policy: TrackSelectionPolicy::default(),
         audio_pids: None,
         subtitle_pids: None,
+        read_profile: None,
     };
     let cancel = CancelToken::new();
     let mut noop = |_frame: ProgressFrame| Ok(());
@@ -530,6 +533,7 @@ fn rip_capacity_preflight_rejects_same_volume_low_space_and_accepts_separate_vol
         track_policy: TrackSelectionPolicy::default(),
         audio_pids: None,
         subtitle_pids: None,
+        read_profile: None,
     };
     let same_vol_tight = RipStorageConfig {
         scratch_dir: Some(&dv_out),
@@ -622,6 +626,7 @@ fn rip_capacity_preflight_rejects_tight_scratch_volume_and_copy_fallback_extra_h
         track_policy: TrackSelectionPolicy::default(),
         audio_pids: None,
         subtitle_pids: None,
+        read_profile: None,
     };
     let coordinator = RipCoordinator::with_config(
         DriveLeaseRegistry::new(),
@@ -893,8 +898,11 @@ fn resolve_local_source_path_normalizes_bare_windows_drive_letters_and_linux_mou
 
     let mounts = parse_linux_mount_map("/dev/sr0 /media/user/Dune\\040Part\\0402 udf ro 0 0\n");
     assert_eq!(
-        mounts.get("/dev/sr0"),
-        Some(&PathBuf::from("/media/user/Dune Part 2"))
+        mounts,
+        vec![(
+            "/dev/sr0".to_owned(),
+            PathBuf::from("/media/user/Dune Part 2")
+        )]
     );
 }
 
@@ -1415,6 +1423,7 @@ fn unmounted_rip_source_decrypts_aacs_unit_and_matches_scan_selection_id() {
         playlist: None,
         expected_selection: Some(scanned_selection),
         keydb: Some(keydb_path),
+        read_profile: None,
     };
     let rip_source =
         RipSource::open(&catalog, "00100.mpls", &request, &cancel, &job).expect("open RipSource");
@@ -1431,6 +1440,327 @@ fn unmounted_rip_source_decrypts_aacs_unit_and_matches_scan_selection_id() {
     assert!(rip_source.is_decrypting());
     assert_eq!(rip_source.bytes_read(), AACS_UNIT_BYTES as u64);
     assert!(rip_source.verify_current().is_ok());
+}
+
+fn write_playable_single_clip_bdmv_dir(root: &Path) {
+    use uvrip_testgen::bdmv::{
+        build_pes_packet, encode_clpi, push_bdav_ts_packets, EpMapEntry, PID_VIDEO_BL,
+    };
+
+    fs::create_dir_all(root.join("BDMV/PLAYLIST")).expect("create PLAYLIST");
+    fs::create_dir_all(root.join("BDMV/CLIPINF")).expect("create CLIPINF");
+    fs::create_dir_all(root.join("BDMV/STREAM")).expect("create STREAM");
+
+    let vps = b"\x40\x01\x0c\x01\xff\xff\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x3c\x95\x98\x09";
+    let sps = b"\x42\x01\x01\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x3c\xa0\x0c\x08\x0d\x96\x59\x59\xa4\x93\x2b\xc0\x5a\x02\x00\x00\x07\xd2\x00\x00\xbb\x80\x10";
+    let pps = b"\x44\x01\xc1\x72\xb4\x62\x40";
+    let idr = b"\x26\x01\x11\x22\x33";
+    let mut au = Vec::new();
+    for nal in [
+        vps.as_slice(),
+        sps.as_slice(),
+        pps.as_slice(),
+        idr.as_slice(),
+    ] {
+        au.extend_from_slice(&[0, 0, 0, 1]);
+        au.extend_from_slice(nal);
+    }
+
+    let mut m2ts = Vec::new();
+    let mut cc = 0u8;
+    let mut arrival = 0u32;
+    let pes = build_pes_packet(0xE0, 180_000, &au);
+    push_bdav_ts_packets(&mut m2ts, PID_VIDEO_BL, &mut cc, &mut arrival, &pes);
+    let clpi = encode_clpi(
+        PID_VIDEO_BL,
+        &[EpMapEntry {
+            pts_45khz: 90_000,
+            spn: 0,
+        }],
+    );
+    let mpls = encode_mpls(&MplsSpec {
+        play_items: vec![PlayItemSpec {
+            clip_name: "00001".to_owned(),
+            connection_condition: CONNECTION_NON_SEAMLESS,
+            in_time: 90_000,
+            out_time: 180_000,
+            video_streams: vec![StnStream {
+                pid: PID_VIDEO_BL,
+                coding_type: CODING_HEVC,
+                lang: *b"und",
+            }],
+            audio_streams: Vec::new(),
+            pg_streams: Vec::new(),
+        }],
+        sub_paths: Vec::new(),
+    });
+    fs::write(root.join("BDMV/PLAYLIST/00100.mpls"), mpls).expect("write mpls");
+    fs::write(root.join("BDMV/CLIPINF/00001.clpi"), clpi).expect("write clpi");
+    fs::write(root.join("BDMV/STREAM/00001.m2ts"), m2ts).expect("write m2ts");
+}
+
+pub(super) struct ImageScsi(pub(super) Option<uvrip_testgen::udf250::Udf250Volume>);
+
+impl uvrip_drive_init::scsi::ScsiTransport for ImageScsi {
+    type Error = io::Error;
+
+    fn execute(
+        &mut self,
+        request: uvrip_drive_init::scsi::ScsiRequest<'_>,
+    ) -> io::Result<uvrip_drive_init::scsi::ScsiResponse> {
+        use uvrip_drive_init::scsi::{DataTransfer, ScsiResponse};
+        use uvrip_transport::OPTICAL_SECTOR_BYTES;
+
+        let read_len = match request.transfer {
+            DataTransfer::Read(n) => n,
+            DataTransfer::Write(_) => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "write"));
+            }
+        };
+        let data = match request.cdb[0] {
+            0 | 0xbb if read_len == 0 => Vec::new(),
+            0x12 => {
+                let mut inq = vec![0u8; read_len.max(36)];
+                inq[0] = 0x05;
+                inq[8..16].copy_from_slice(b"PIONEER ");
+                inq[16..32].copy_from_slice(b"BD-RW   BDR-S13U");
+                inq[32..36].copy_from_slice(b"1.02");
+                inq.truncate(read_len);
+                inq
+            }
+            0x25 => {
+                let mut cap = Vec::with_capacity(8);
+                let last = self
+                    .0
+                    .as_ref()
+                    .map_or(511, |volume| volume.total_sectors - 1);
+                cap.extend_from_slice(&last.to_be_bytes());
+                cap.extend_from_slice(&(OPTICAL_SECTOR_BYTES as u32).to_be_bytes());
+                cap
+            }
+            0x28 | 0xa8 if self.0.is_some() => {
+                let volume = self.0.as_ref().unwrap();
+                let first = u32::from_be_bytes(request.cdb[2..6].try_into().unwrap());
+                let mut data = vec![0; read_len];
+                for (index, sector) in data
+                    .as_chunks_mut::<OPTICAL_SECTOR_BYTES>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    if let Some(bytes) = volume.sectors.get(&(first + index as u32)) {
+                        sector.copy_from_slice(bytes);
+                    }
+                }
+                data
+            }
+            opcode if self.0.is_some() => {
+                panic!("unexpected command during disc check: {opcode:#x}")
+            }
+            _ => vec![0u8; read_len],
+        };
+        let transferred = data.len();
+        Ok(ScsiResponse {
+            data,
+            sense: Vec::new(),
+            scsi_status: 0,
+            host_status: 0,
+            driver_status: 0,
+            transferred,
+            residual: 0,
+        })
+    }
+}
+
+#[test]
+fn standard_profile_checks_the_mounted_selection_before_opening_the_transport() {
+    let disc = TempDir::new("standard-profile-selection");
+    let out = TempDir::new("standard-profile-output");
+    write_playable_single_clip_bdmv_dir(disc.path());
+    let cancel = CancelToken::new();
+    let source = DirBdmvCatalog::open(disc.path()).unwrap();
+    let scan = scan_bound_source(&source, &cancel, &mut |_| Ok(())).unwrap();
+    let profile = ReadProfile::STANDARD;
+    let request = RipRequest {
+        device: "Z:".to_owned(),
+        title_index: 0,
+        output_dir: out.path().to_path_buf(),
+        keydb: None,
+        playlist: Some(scan.titles[0].playlist.clone()),
+        expected_selection: Some(scan.selection_ids[&0].clone()),
+        track_policy: TrackSelectionPolicy::default(),
+        audio_pids: None,
+        subtitle_pids: None,
+        read_profile: Some(profile),
+    };
+    let backend = LocalBdmvBackend::default();
+    let run = |open: bool| {
+        backend.rip_optical_with_profile_using(
+            disc.path(),
+            "Z:",
+            profile,
+            &request,
+            &cancel,
+            &mut |frame| {
+                assert!(open, "unexpected setup or rip progress: {}", frame.phase);
+                Ok(())
+            },
+            |_, cmd| -> io::Result<ScsiOpticalTransport<ImageScsi>> {
+                assert!(open, "opened the transport after the playlist changed");
+                assert_eq!(cmd, profile.command);
+                Err(io::ErrorKind::Unsupported.into())
+            },
+        )
+    };
+    let saved = run(true).unwrap();
+    assert!(
+        uvrip_mkv_verify::verify_mkv_bytes(&fs::read(saved).unwrap())
+            .unwrap()
+            .passed
+    );
+    fs::write(
+        disc.path().join("BDMV/PLAYLIST/00100.mpls"),
+        build_two_clip_mpls("00001", "00001"),
+    )
+    .unwrap();
+    assert_eq!(run(false).unwrap_err().error_code(), "stale_selection");
+}
+
+#[test]
+fn mounted_fallback_keeps_recovery_without_preparing_the_drive_twice() {
+    let disc = TempDir::new("mounted-fallback");
+    write_playable_single_clip_bdmv_dir(disc.path());
+    let mut catalog = DirBdmvCatalog::open(disc.path()).unwrap();
+    for prepared in [true, false] {
+        catalog.fallback_drive = Some(RipDrive {
+            device: "Z:".to_owned(),
+            prepared,
+        });
+        let recovery = mounted_rip_recovery(&catalog, "Z:", true, &CancelToken::new(), &mut |_| {
+            panic!("the fallback tried to prepare the drive a second time")
+        })
+        .unwrap()
+        .expect("keep the mounted disconnect handler");
+        if !prepared {
+            recovery().unwrap();
+        }
+    }
+}
+
+#[test]
+fn optical_profile_falls_back_to_dir_catalog_only_on_invalid_input_or_unsupported() {
+    // Regression: non-optical Windows drive roots (Z:\BDMV -> InvalidInput) and Unsupported
+    // platforms fall back to DirBdmvCatalog + RipSource chunking when a mounted BDMV dir exists,
+    // while WouldBlock, PermissionDenied, real transport I/O errors, corrupt UDF volumes, and
+    // unmounted devices must still surface their errors without falling back.
+    let disc = TempDir::new("optical-fallback-disc");
+    let out_root = TempDir::new("optical-fallback-out");
+    write_playable_single_clip_bdmv_dir(disc.path());
+
+    let backend = LocalBdmvBackend::default();
+    let profile = ReadProfile::COMPACT;
+    let cancel = CancelToken::new();
+    let mut noop = |_frame: ProgressFrame| Ok(());
+    let make_req = |sub: &str| RipRequest {
+        device: "Z:\\".to_owned(),
+        title_index: 0,
+        output_dir: out_root.path().join(sub),
+        keydb: None,
+        playlist: None,
+        expected_selection: None,
+        track_policy: TrackSelectionPolicy::default(),
+        audio_pids: None,
+        subtitle_pids: None,
+        read_profile: Some(profile),
+    };
+
+    // InvalidInput and Unsupported on a mounted BDMV directory fall back cleanly and mux valid MKV.
+    for (kind, sub) in [
+        (io::ErrorKind::InvalidInput, "fallback-invalid-input"),
+        (io::ErrorKind::Unsupported, "fallback-unsupported"),
+    ] {
+        let mkv = backend
+            .rip_optical_with_profile_using(
+                disc.path(),
+                "Z:\\",
+                profile,
+                &make_req(sub),
+                &cancel,
+                &mut noop,
+                |_dev, _cmd| -> io::Result<ScsiOpticalTransport<ImageScsi>> {
+                    Err(io::Error::new(kind, "not an optical drive"))
+                },
+            )
+            .expect("mounted BDMV dir should fall back to DirBdmvCatalog");
+        let report =
+            uvrip_mkv_verify::verify_mkv_bytes(&fs::read(&mkv).unwrap()).expect("verify MKV");
+        assert!(report.passed, "sub={sub} issues={:?}", report.issues);
+    }
+
+    // Real optical/access errors MUST NOT fall back even when a mounted BDMV directory exists.
+    let run_open_err = |dir: &Path, dev: &str, sub: &str, kind: io::ErrorKind| {
+        let mut cb = |_frame: ProgressFrame| Ok(());
+        backend
+            .rip_optical_with_profile_using(
+                dir,
+                dev,
+                profile,
+                &make_req(sub),
+                &cancel,
+                &mut cb,
+                |_dev, _cmd| -> io::Result<ScsiOpticalTransport<ImageScsi>> {
+                    Err(io::Error::new(kind, "simulated optical open error"))
+                },
+            )
+            .expect_err("expected optical open error to surface")
+    };
+
+    assert!(matches!(
+        run_open_err(disc.path(), "E:\\", "err-busy", io::ErrorKind::WouldBlock),
+        EngineError::DriveBusy(_)
+    ));
+    assert!(matches!(
+        run_open_err(
+            disc.path(),
+            "E:\\",
+            "err-denied",
+            io::ErrorKind::PermissionDenied
+        ),
+        EngineError::DeviceAccessDenied(_)
+    ));
+    assert!(matches!(
+        run_open_err(disc.path(), "E:\\", "err-io", io::ErrorKind::Other),
+        EngineError::ReadError(_)
+    ));
+
+    // Corrupt UDF volume after optical open succeeds MUST NOT fall back to DirBdmvCatalog.
+    let corrupt_udf = backend
+        .rip_optical_with_profile_using(
+            disc.path(),
+            "E:\\",
+            profile,
+            &make_req("err-corrupt-udf"),
+            &cancel,
+            &mut noop,
+            |_dev, cmd| ScsiOpticalTransport::from_transport(ImageScsi(None), cmd),
+        )
+        .expect_err("corrupt UDF must surface ReadError, not fall back");
+    assert!(
+        matches!(corrupt_udf, EngineError::ReadError(_)),
+        "got {corrupt_udf:?}"
+    );
+
+    // Unmounted raw device with InvalidInput does NOT fall back (no mounted BDMV directory).
+    let missing_dir = out_root.path().join("not-a-bdmv-dir");
+    assert!(matches!(
+        run_open_err(
+            &missing_dir,
+            "Z:\\",
+            "err-unmounted",
+            io::ErrorKind::InvalidInput
+        ),
+        EngineError::InvalidArguments(_)
+    ));
 }
 
 #[test]
@@ -1454,4 +1784,706 @@ fn map_udf_open_error_labels_optical_drives_separately_from_udf_images() {
         .to_string()
         .starts_with("failed to open UDF image movie.iso:"));
     assert!(iso.to_string().contains("corrupt"));
+}
+
+#[test]
+fn a_prepared_drive_is_prepared_again_once_it_answers() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    let recovery = drive_recovery_with(
+        RipDrive {
+            device: "F:".to_owned(),
+            prepared: true,
+        },
+        CancelToken::default(),
+        move |device, _| {
+            assert_eq!(device, "F:");
+            // Gone on the first try, back on the second.
+            Ok(seen.fetch_add(1, Ordering::SeqCst) > 0)
+        },
+    );
+    assert!(recovery().is_err());
+    recovery().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn scsi_wait_probes_readiness_without_repeating_setup_until_the_drive_returns() {
+    let cancel = CancelToken::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&calls);
+    let recovery = drive_recovery_with(
+        RipDrive {
+            device: "E:".to_owned(),
+            prepared: true,
+        },
+        cancel.clone(),
+        move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        },
+    );
+    let mut polls = 0;
+    let original = ([1; 28], 1000);
+    recover_optical_session(
+        "E:",
+        &cancel,
+        original,
+        || recovery(),
+        || {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            polls += 1;
+            match polls {
+                1 => Err(io::ErrorKind::InvalidInput.into()),
+                2 => Err(io::Error::other("not ready")),
+                _ => Ok(original),
+            }
+        },
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(polls, 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn scsi_wait_never_resumes_on_changed_drive_or_capacity_cancel_or_timeout() {
+    let original = ([1; 28], 1000);
+    for (seen, kind) in [
+        (([2; 28], 1000), io::ErrorKind::Other),
+        (([1; 28], 999), io::ErrorKind::Other),
+        (original, io::ErrorKind::Interrupted),
+        (original, io::ErrorKind::TimedOut),
+    ] {
+        let cancel = CancelToken::new();
+        let mut attempts = 0;
+        let window = if kind == io::ErrorKind::TimedOut {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(1)
+        };
+        let result = recover_optical_session(
+            "E:",
+            &cancel,
+            original,
+            || {
+                attempts += 1;
+                Err(io::ErrorKind::NotConnected.into())
+            },
+            || {
+                if kind == io::ErrorKind::Interrupted {
+                    cancel.cancel();
+                }
+                Ok(seen)
+            },
+            window,
+            Duration::ZERO,
+        );
+        assert_eq!(result.unwrap_err().kind(), kind);
+        assert_eq!(attempts, 0);
+    }
+}
+
+#[test]
+fn reconnect_checks_the_selected_playlist_even_when_scsi_capacity_and_drive_match() {
+    let cancel = CancelToken::new();
+    let make_probe = |first, second| {
+        let mut image = uvrip_testgen::udf250::Udf250Builder::new("DISC");
+        image.add_file(
+            "BDMV/PLAYLIST/00100.mpls",
+            build_two_clip_mpls(first, second),
+        );
+        image.add_file("BDMV/STREAM/00001.m2ts", vec![0; 192 * 4]);
+        image.add_file("BDMV/STREAM/00002.m2ts", vec![0; 192 * 4]);
+        ScsiOpticalTransport::from_transport(
+            ImageScsi(Some(image.build())),
+            ReadProfile::STANDARD.command,
+        )
+        .unwrap()
+    };
+    let request = RipRequest {
+        device: "Z:".to_owned(),
+        title_index: 0,
+        output_dir: PathBuf::new(),
+        keydb: None,
+        playlist: Some("00100.mpls".into()),
+        expected_selection: Some(selection_id(
+            "00100.mpls",
+            &build_two_clip_mpls("00001", "00002"),
+            None,
+        )),
+        track_policy: TrackSelectionPolicy::default(),
+        audio_pids: None,
+        subtitle_pids: None,
+        read_profile: Some(ReadProfile::STANDARD),
+    };
+    let disc = make_probe("00001", "00002");
+    let other = make_probe("00002", "00001");
+    let original = (disc.inquiry_identity(), disc.total_sectors());
+    assert_eq!(original, (other.inquiry_identity(), other.total_sectors()));
+    verify_reconnected_disc(disc, "Z:", &request, &cancel).unwrap();
+    let error = verify_reconnected_disc(other, "Z:", &request, &cancel).unwrap_err();
+    assert_eq!(error.error_code(), "stale_selection");
+    let mut polls = 0;
+    let result = recover_optical_session(
+        "Z:",
+        &cancel,
+        original,
+        || panic!("attempted setup on a different disc"),
+        || {
+            polls += 1;
+            Err(io::ErrorKind::InvalidData.into())
+        },
+        Duration::from_secs(1),
+        Duration::ZERO,
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(polls, 1);
+}
+
+#[test]
+fn scsi_wait_does_not_retry_failed_setup() {
+    let error = recover_optical_session(
+        "E:",
+        &CancelToken::new(),
+        ([1; 28], 1000),
+        || Err(io::ErrorKind::PermissionDenied.into()),
+        || Ok(([1; 28], 1000)),
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn a_drive_the_rip_did_not_prepare_is_not_prepared_mid_rip() {
+    let recovery = drive_recovery_with(
+        RipDrive {
+            device: "F:".to_owned(),
+            prepared: false,
+        },
+        CancelToken::default(),
+        |_, _| panic!("the rip did not prepare this drive"),
+    );
+    recovery().unwrap();
+}
+
+#[test]
+fn reconnect_rejects_a_replaced_playlist_before_preparing_the_drive() {
+    let disc = TempDir::new("reconnected-disc");
+    write_screen_pass_twin_dir(disc.path());
+    let root = disc.path().join("BDMV");
+    let playlist = root.join("PLAYLIST/00100.mpls");
+    let expected = fs::read(&playlist).unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    let recover = crate::rip_source::mounted_drive_recovery(
+        &root,
+        "00100.mpls",
+        &expected,
+        None,
+        Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
+    );
+    let replacement = build_two_clip_mpls("00002", "00001");
+    assert_eq!(expected.len(), replacement.len());
+    fs::write(&playlist, replacement).unwrap();
+    assert_eq!(recover().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    fs::write(&playlist, expected).unwrap();
+    recover().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn macos_mounts_and_identical_drives_keep_one_row_and_one_id_per_service() {
+    let drive = |device: &str| uvrip_scsi::OpticalDriveInfo {
+        device: device.to_owned(),
+        vendor: "HL-DT-ST".into(),
+        product: "BU40N".into(),
+        revision: "1.03".into(),
+        has_media: device.starts_with("/dev/"),
+        responsive: true,
+        letter: '\0',
+        volume_label: String::new(),
+    };
+    let first = macos_drive_list(vec![(1, drive("ioreg:0000000000000001"))], vec![]);
+    assert_eq!(first[0].state, "empty");
+    let temp = TempDir::new("macos-snapshot");
+    let mount = temp.path().join("Optical");
+    let image = temp.path().join("Image");
+    for path in [&mount, &image] {
+        fs::create_dir_all(path.join("BDMV/PLAYLIST")).unwrap();
+    }
+    let rows = macos_drive_list(
+        vec![(1, drive("/dev/disk2")), (2, drive("/dev/disk3"))],
+        vec![
+            (mount.clone(), Some("/dev/disk2".into())),
+            (image.clone(), None),
+            (mount, Some("/dev/disk2".into())),
+        ],
+    );
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].id, first[0].id);
+    assert_ne!(rows[0].id, rows[1].id);
+    assert_eq!(rows[0].state, "ready");
+    assert_eq!(rows[0].disc_name, "Optical");
+    assert_eq!(rows[1].state, "loaded");
+    assert_eq!(rows[2].device, image.to_string_lossy());
+    let fallback = macos_drive_list(vec![], vec![(image, Some("/dev/disk9".into()))]);
+    assert_eq!(fallback[0].disc_name, "Image");
+}
+
+#[test]
+fn ioreg_selectors_and_linux_sg_nodes_are_recognized_and_malformed_ones_rejected() {
+    let valid_ioreg = "ioreg:0000000000000042";
+    assert!(is_macos_ioreg_selector(valid_ioreg));
+    assert!(is_optical_device_path(valid_ioreg));
+    assert_eq!(
+        resolve_optical_device_for_rip(valid_ioreg).as_deref(),
+        Some(valid_ioreg)
+    );
+    assert_eq!(
+        canonical_drive_key(Path::new(valid_ioreg)),
+        DriveKey::MacOsRegistry { registry_id: 0x42 }
+    );
+    let io_err = UdfError::Io {
+        lba: None,
+        source: io::Error::other("disconnected"),
+    };
+    assert!(
+        map_udf_open_error(Path::new(valid_ioreg), &io_err)
+            .to_string()
+            .starts_with("failed to open optical drive ioreg:0000000000000042:"),
+        "valid ioreg selector must be labeled as an optical drive"
+    );
+
+    for invalid in [
+        "ioreg:",
+        "ioreg:0000000000000000",
+        "ioreg:1234",
+        "ioreg:000000000000004g",
+        "ioreg:00000000000000420",
+    ] {
+        assert!(!is_macos_ioreg_selector(invalid), "must reject {invalid}");
+        assert!(!is_optical_device_path(invalid), "must reject {invalid}");
+    }
+
+    assert!(is_linux_sg_node(Path::new("/dev/sg0")));
+    assert!(is_linux_sg_device_path(Path::new("/dev/sg0")));
+    assert!(is_linux_sg_node(Path::new("/dev/sg12")));
+    assert!(!is_linux_sg_node(Path::new("/dev/sg")));
+    assert!(!is_linux_sg_node(Path::new("/dev/sr0")));
+    assert!(!is_linux_sg_device_path(Path::new("/dev/sr0")));
+    assert!(is_linux_optical_device_node(Path::new("/dev/sr0")));
+    assert!(is_linux_optical_device_node(Path::new("/dev/sg0")));
+    assert!(!is_linux_optical_device_node(Path::new("/dev/sda1")));
+    assert_eq!(
+        resolve_optical_device_for_rip("/dev/sg0").as_deref(),
+        Some("/dev/sg0")
+    );
+}
+
+#[test]
+fn default_optical_rip_profile_routes_macos_protected_and_unmounted_and_linux_unmounted() {
+    let dir = TempDir::new("default-rip-profile");
+    write_screen_pass_twin_dir(dir.path());
+    let unmounted = dir.path().join("not-mounted");
+
+    // macOS: mounted protected optical disc auto-routes to STANDARD so drive-init runs.
+    assert_eq!(
+        default_optical_rip_profile("macos", dir.path(), Some("/dev/disk4"), None, || Ok(true))
+            .unwrap(),
+        Some(ReadProfile::STANDARD)
+    );
+    // macOS: mounted unencrypted optical disc stays on fast mounted reads without unmounting.
+    assert_eq!(
+        default_optical_rip_profile("macos", dir.path(), Some("/dev/disk4"), None, || Ok(false))
+            .unwrap(),
+        None
+    );
+    // macOS: unmounted optical disc routes to STANDARD without calling mounted probe.
+    assert_eq!(
+        default_optical_rip_profile(
+            "macos",
+            &unmounted,
+            Some("ioreg:0000000000000042"),
+            None,
+            || panic!("unmounted source must not inspect mounted catalog"),
+        )
+        .unwrap(),
+        Some(ReadProfile::STANDARD)
+    );
+    // Linux: unmounted /dev/sr0 or /dev/sg0 auto-routes to STANDARD.
+    assert_eq!(
+        default_optical_rip_profile("linux", &unmounted, Some("/dev/sr0"), None, || {
+            panic!("linux does not inspect mounted catalog here")
+        })
+        .unwrap(),
+        Some(ReadProfile::STANDARD)
+    );
+    assert_eq!(
+        default_optical_rip_profile("linux", &unmounted, Some("/dev/sg0"), None, || Ok(false))
+            .unwrap(),
+        Some(ReadProfile::STANDARD)
+    );
+    // Linux: mounted BDMV directory stays on mounted path.
+    assert_eq!(
+        default_optical_rip_profile("linux", dir.path(), Some("/dev/sr0"), None, || Ok(true))
+            .unwrap(),
+        None
+    );
+    // Windows: stays on mounted path when read_profile is None.
+    assert_eq!(
+        default_optical_rip_profile("windows", dir.path(), Some("E:"), None, || Ok(true)).unwrap(),
+        None
+    );
+    // Explicit profile always wins across platforms.
+    assert_eq!(
+        default_optical_rip_profile(
+            "macos",
+            dir.path(),
+            Some("/dev/disk4"),
+            Some(ReadProfile::COMPACT),
+            || panic!("explicit profile must bypass mounted probe"),
+        )
+        .unwrap(),
+        Some(ReadProfile::COMPACT)
+    );
+}
+
+#[test]
+fn map_udf_open_error_maps_would_block_and_ebusy_to_drive_busy_and_macos_scan_fallback() {
+    let would_block = UdfError::Io {
+        lba: None,
+        source: io::Error::new(io::ErrorKind::WouldBlock, "drive busy"),
+    };
+    let mapped = map_udf_open_error(Path::new("/dev/disk4"), &would_block);
+    assert!(matches!(mapped, EngineError::DriveBusy(_)));
+    assert_eq!(mapped.exit_code(), 10);
+
+    #[cfg(unix)]
+    {
+        let ebusy = UdfError::Io {
+            lba: None,
+            source: io::Error::from_raw_os_error(16),
+        };
+        let mapped = map_udf_open_error(Path::new("/dev/sr0"), &ebusy);
+        assert!(matches!(mapped, EngineError::DriveBusy(_)));
+        assert_eq!(mapped.exit_code(), 10);
+    }
+
+    let denied = UdfError::Io {
+        lba: None,
+        source: io::ErrorKind::PermissionDenied.into(),
+    };
+    let not_found = UdfError::Io {
+        lba: None,
+        source: io::ErrorKind::NotFound.into(),
+    };
+    let other = UdfError::Io {
+        lba: None,
+        source: io::Error::other("io fail"),
+    };
+    assert!(should_fallback_macos_udf_scan_to_scsi(
+        Path::new("/dev/disk4"),
+        &denied
+    ));
+    assert!(should_fallback_macos_udf_scan_to_scsi(
+        Path::new("/dev/rdisk4"),
+        &not_found
+    ));
+    assert!(!should_fallback_macos_udf_scan_to_scsi(
+        Path::new("/dev/disk4"),
+        &other
+    ));
+    assert!(!should_fallback_macos_udf_scan_to_scsi(
+        Path::new("/tmp/movie.iso"),
+        &denied
+    ));
+}
+
+#[test]
+fn linux_mount_map_preserves_multi_mounts_and_full_three_digit_octal_escapes() {
+    let mounts = parse_linux_mount_map(
+        "/dev/sr0 /media/user/Disc\\040\\0431 udf ro 0 0\n\
+         /dev/sr0 /mnt/bind\\011copy\\134alt udf ro 0 0\n",
+    );
+    assert_eq!(mounts.len(), 2);
+    assert_eq!(mounts[0].1, PathBuf::from("/media/user/Disc #1"));
+    assert_eq!(mounts[1].1, PathBuf::from("/mnt/bind\tcopy\\alt"));
+    assert_eq!(
+        linux_optical_device_for_mount_path_in_map(Path::new("/media/user/Disc #1/BDMV"), &mounts)
+            .as_deref(),
+        Some("/dev/sr0")
+    );
+    assert_eq!(
+        linux_optical_device_for_mount_path_in_map(Path::new("/mnt/bind\tcopy\\alt/BDMV"), &mounts)
+            .as_deref(),
+        Some("/dev/sr0")
+    );
+}
+
+#[test]
+fn linux_and_macos_drive_lists_map_unresponsive_and_empty_identity_consistently() {
+    let linux_rows = linux_drive_list(
+        vec![
+            uvrip_scsi::OpticalDriveInfo {
+                letter: '\0',
+                device: "/dev/sr0".into(),
+                vendor: "HL-DT-ST".into(),
+                product: "BD-RE BU40N".into(),
+                revision: "1.03".into(),
+                volume_label: String::new(),
+                has_media: false,
+                responsive: true,
+            },
+            uvrip_scsi::OpticalDriveInfo {
+                letter: '\0',
+                device: "/dev/sr1".into(),
+                vendor: String::new(),
+                product: String::new(),
+                revision: String::new(),
+                volume_label: String::new(),
+                has_media: false,
+                responsive: false,
+            },
+        ],
+        &[],
+    );
+    assert_eq!(linux_rows[0].state, "empty");
+    assert_eq!(linux_rows[0].name, "HL-DT-ST BD-RE BU40N");
+    assert_eq!(linux_rows[1].state, "unresponsive");
+    assert_eq!(linux_rows[1].name, "Optical Drive (/dev/sr1)");
+    assert!(linux_rows[1].status_text.contains("not responding"));
+
+    let mac_rows = macos_drive_list(
+        vec![(
+            0x99,
+            uvrip_scsi::OpticalDriveInfo {
+                letter: '\0',
+                device: "ioreg:0000000000000099".into(),
+                vendor: String::new(),
+                product: String::new(),
+                revision: String::new(),
+                volume_label: String::new(),
+                has_media: false,
+                responsive: true,
+            },
+        )],
+        vec![],
+    );
+    assert_eq!(mac_rows[0].name, "Optical Drive (ioreg:0000000000000099)");
+    assert!(is_macos_candidate_local_disk_mount(
+        Path::new("/mnt/custom/disc"),
+        "/dev/disk4"
+    ));
+    assert!(!is_macos_candidate_local_disk_mount(
+        Path::new("/Volumes/NAS"),
+        "//user@nas/share"
+    ));
+    assert!(!is_macos_candidate_local_disk_mount(
+        Path::new("/"),
+        "/dev/disk3s1s1"
+    ));
+}
+
+#[test]
+fn udf_catalog_matches_dir_catalog_matrix256_bdj_resolution_and_avoids_dev_basename_label() {
+    let dir = TempDir::new("udf-dir-parity");
+    write_screen_pass_twin_dir(dir.path());
+    fs::create_dir_all(dir.path().join("BDMV/JAR/00001")).unwrap();
+    let dcx = "<disc><mainPlaylist>00200.mpls</mainPlaylist></disc>";
+    fs::write(dir.path().join("BDMV/JAR/00001/dcx.xml"), dcx).unwrap();
+    fs::create_dir_all(dir.path().join("BDMV/META/DL")).unwrap();
+    let bdmt = "<disclib><di:title><di:name>Parity Film</di:name></di:title></disclib>";
+    fs::write(dir.path().join("BDMV/META/DL/bdmt_eng.xml"), bdmt).unwrap();
+
+    let mut builder = uvrip_testgen::udf250::Udf250Builder::new("");
+    for rel in [
+        "BDMV/PLAYLIST/00100.mpls",
+        "BDMV/PLAYLIST/00200.mpls",
+        "BDMV/STREAM/00001.m2ts",
+        "BDMV/STREAM/00002.m2ts",
+        "BDMV/JAR/00001/dcx.xml",
+        "BDMV/META/DL/bdmt_eng.xml",
+    ] {
+        builder.add_file(rel, fs::read(dir.path().join(rel)).unwrap());
+    }
+    let vol = builder.build();
+    let mut iso_bytes =
+        vec![0u8; (vol.total_sectors as usize) * uvrip_testgen::udf250::SECTOR_SIZE];
+    for (&lba, sector) in &vol.sectors {
+        let start = (lba as usize) * uvrip_testgen::udf250::SECTOR_SIZE;
+        iso_bytes[start..start + uvrip_testgen::udf250::SECTOR_SIZE].copy_from_slice(sector);
+    }
+
+    let dir_cat = DirBdmvCatalog::open(dir.path()).unwrap();
+    let udf_cat = UdfBdmvCatalog::open_with_reader(
+        uvrip_udf::SliceSectorReader::new(&iso_bytes),
+        Path::new("/dev/sr0"),
+        None,
+    )
+    .unwrap();
+
+    let dir_files = dir_cat.disc_files();
+    let udf_files = udf_cat.disc_files();
+    assert_eq!(udf_files, dir_files);
+    let dir_refs: Vec<(&str, u64)> = dir_files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let udf_refs: Vec<(&str, u64)> = udf_files.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    assert_eq!(matrix256(&udf_refs), matrix256(&dir_refs));
+    assert_eq!(udf_cat.read_bdj_manifests(), dir_cat.read_bdj_manifests());
+
+    let cancel = CancelToken::new();
+    let dir_scan = scan_bound_source(&dir_cat, &cancel, &mut |_| Ok(())).unwrap();
+    let udf_scan = scan_bound_source(&udf_cat, &cancel, &mut |_| Ok(())).unwrap();
+    assert_eq!(udf_scan.selection_ids, dir_scan.selection_ids);
+    assert_eq!(
+        udf_scan
+            .titles
+            .iter()
+            .filter(|t| t.selected)
+            .map(|t| t.playlist.as_str())
+            .collect::<Vec<_>>(),
+        ["00200.mpls"]
+    );
+    assert_eq!(
+        dir_scan
+            .titles
+            .iter()
+            .filter(|t| t.selected)
+            .map(|t| t.playlist.as_str())
+            .collect::<Vec<_>>(),
+        ["00200.mpls"]
+    );
+
+    // Empty volume label + no BDMT on a raw device path must fall back to "UDF_DISC", not "sr0".
+    let mut unlabeled = uvrip_testgen::udf250::Udf250Builder::new("");
+    unlabeled.add_file(
+        "BDMV/PLAYLIST/00100.mpls",
+        build_two_clip_mpls("00001", "00002"),
+    );
+    unlabeled.add_file("BDMV/STREAM/00001.m2ts", vec![0u8; 192 * 4]);
+    let unlabeled_vol = unlabeled.build();
+    let mut unlabeled_bytes =
+        vec![0u8; (unlabeled_vol.total_sectors as usize) * uvrip_testgen::udf250::SECTOR_SIZE];
+    for (&lba, sector) in &unlabeled_vol.sectors {
+        let start = (lba as usize) * uvrip_testgen::udf250::SECTOR_SIZE;
+        unlabeled_bytes[start..start + uvrip_testgen::udf250::SECTOR_SIZE].copy_from_slice(sector);
+    }
+    for dev in ["/dev/sr0", "/dev/disk4", "ioreg:0000000000000001"] {
+        let cat = UdfBdmvCatalog::open_with_reader(
+            uvrip_udf::SliceSectorReader::new(&unlabeled_bytes),
+            Path::new(dev),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cat.disc_label(),
+            "UDF_DISC",
+            "raw device path {dev} must not become disc_label"
+        );
+    }
+}
+
+#[test]
+fn mounted_bdmv_lookups_handle_lowercase_dirs_and_uppercase_extensions_while_rejecting_symlinks() {
+    let dir = TempDir::new("ci-bdmv-tree");
+    fs::create_dir_all(dir.path().join("bdmv/playlist")).unwrap();
+    fs::create_dir_all(dir.path().join("bdmv/stream")).unwrap();
+    fs::create_dir_all(dir.path().join("bdmv/meta/dl")).unwrap();
+    fs::create_dir_all(dir.path().join("bdmv/jar/00001")).unwrap();
+    let mpls1 = build_two_clip_mpls("00001", "00002");
+    let mpls2 = build_two_clip_mpls("00002", "00001");
+    fs::write(dir.path().join("bdmv/playlist/00100.MPLS"), &mpls1).unwrap();
+    fs::write(dir.path().join("bdmv/playlist/00200.MPLS"), &mpls2).unwrap();
+    fs::write(
+        dir.path().join("bdmv/stream/00001.M2TS"),
+        vec![0u8; 192 * 8],
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("bdmv/stream/00002.M2TS"),
+        vec![0u8; 192 * 8],
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("bdmv/meta/dl/BDMT_ENG.XML"),
+        "<disclib><di:title><di:name>Case Film</di:name></di:title></disclib>",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("bdmv/jar/00001/DCX.XML"),
+        "<disc><mainPlaylist>00200.mpls</mainPlaylist></disc>",
+    )
+    .unwrap();
+
+    let bdmv_root = resolve_bdmv_root(dir.path()).expect("lowercase bdmv/playlist must resolve");
+    let catalog = DirBdmvCatalog::open(dir.path()).unwrap();
+    assert_eq!(catalog.disc_label(), "Case Film");
+    assert_eq!(catalog.m2ts_size("00001"), Some(192 * 8));
+    let manifests = catalog.read_bdj_manifests();
+    assert_eq!(
+        manifests
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>(),
+        vec!["BDMV/JAR/00001/DCX.XML", "BDMV/META/dl/BDMT_ENG.XML"]
+    );
+
+    let cancel = CancelToken::new();
+    let scan = scan_bound_source(&catalog, &cancel, &mut |_| Ok(())).unwrap();
+    assert_eq!(scan.titles.len(), 2);
+    assert!(scan.titles[1].selected);
+
+    let req = RipRequest {
+        device: dir.path().to_string_lossy().into_owned(),
+        title_index: 1,
+        output_dir: PathBuf::new(),
+        keydb: None,
+        playlist: Some("00200.mpls".into()),
+        expected_selection: Some(scan.selection_ids[&1].clone()),
+        track_policy: TrackSelectionPolicy::default(),
+        audio_pids: None,
+        subtitle_pids: None,
+        read_profile: None,
+    };
+    let read_bytes = read_selected_playlist(&catalog, &req, "00200.mpls", &cancel).unwrap();
+    assert_eq!(read_bytes, mpls2);
+
+    let recover = crate::rip_source::mounted_drive_recovery(
+        &bdmv_root,
+        "00200.mpls",
+        &mpls2,
+        None,
+        Arc::new(|| Ok(())),
+    );
+    recover().expect("mounted_drive_recovery must resolve uppercase 00200.MPLS");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym = dir.path().join("bdmv/playlist/00300.MPLS");
+        symlink(dir.path().join("bdmv/playlist/00200.MPLS"), &sym).unwrap();
+        assert_eq!(
+            resolve_child_entry(&bdmv_root.join("playlist"), "00300.mpls", false),
+            None
+        );
+    }
+}
+
+#[test]
+fn canonical_drive_key_keeps_distinct_local_directories_separate() {
+    let dir_a = TempDir::new("local-key-a");
+    let dir_b = TempDir::new("local-key-b");
+    let key_a = canonical_drive_key(dir_a.path());
+    let key_b = canonical_drive_key(dir_b.path());
+    assert_ne!(
+        key_a, key_b,
+        "distinct local directories on the same fixed disk must not collide in DriveLeaseRegistry"
+    );
 }

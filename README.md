@@ -41,6 +41,14 @@ Download the package above, extract it, and open a terminal in the folder contai
 ./uvrip rip --device /dev/sr0 --title 0 --output ./rips
 ```
 
+**macOS · Terminal** · [Build from source](engine/README.md#macos)
+
+```sh
+./uvrip drives
+./uvrip scan --device "/Volumes/My Disc"
+./uvrip rip --device "/Volumes/My Disc" --title 0 --output ./rips
+```
+
 Your movie lands in **`./rips/title_00.mkv`** with all audio and subtitle tracks. UVRIP won’t overwrite an existing file.
 
 **Need your drive name?** Run `.\uvrip.exe drives` or `./uvrip drives`. You can also pass a folder containing `BDMV/` or a UDF disc image to `--device`.

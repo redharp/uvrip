@@ -38,6 +38,20 @@ uvrip verify-mkv ./rips/title_00.mkv
 
 Swap `./disc` for `./movie.iso`, a Windows drive letter like `E:`, or a Linux device like `/dev/sr0`. See the [track recipes](../README.md#choose-your-tracks) to filter languages or select individual streams. Run `uvrip help rip` for all options.
 
+### Direct optical reads
+
+UVRIP normally reads a mounted disc through the filesystem. On Windows, Linux and [macOS](#macos), use a read profile to request direct optical reads and sector diagnostics.
+
+```sh
+target/release/uvrip rip --device /dev/sr0 --title 0 --output ./rips --read-profile standard
+```
+
+Choose `standard`, `compact` or a profile JSON file. You can also use `--read-command` with `read10` or `read12` and `--read-chunk-sectors` with a count from 1 to 256. Command-line settings take priority over `UVRIP_READ_PROFILE`. A profile also controls chunking for UDF images.
+
+If a drive disconnects during a direct read, UVRIP waits up to two minutes for a matching model, revision and disc capacity. If the rip uses a saved playlist, UVRIP also checks the selection against the disc again before repeating setup. It only repeats setup if the rip previously prepared the drive.
+
+If a block read fails, the optical reader can retry the block before isolating bad sectors. It may lower the read speed during recovery and requests maximum speed again when the session ends. A drive can decline speed changes. For a host monitoring the disc, add `--log-frames` to receive physical position updates. Keep title progress separate because the drive can seek across unrelated parts of the disc.
+
 ### Simulated sources
 
 Use `mock://` to try `scan`, `rip`, or `compatibility`. A mock rip writes a text placeholder with an `.mkv` extension. Use a scratch directory. To test real media parsing, muxing, and verification together on generated data, run the [end-to-end test](#development).
@@ -162,6 +176,28 @@ A **profile** describes how UVRIP recognizes and communicates with a firmware bu
 
 Some Pioneer firmware identities share a profile. For recognized LG stock builds, UVRIP can use a compatible runtime already in memory.
 
+### macOS
+
+With Rust and the Xcode Command Line Tools installed, run these commands from the repository root. Use the path from `drives` in place of `/dev/disk4`. Disk numbers can change when you swap discs.
+
+```sh
+make build
+cd engine/target/release
+./uvrip drives
+./uvrip capture-drive --device /dev/disk4
+./uvrip scan --device "/Volumes/My Disc"
+```
+
+UVRIP lists optical drives through IOKit. An empty drive gets an `ioreg:` identifier that you can pass to `capture-drive` for a standard report. Two identical drives have distinct identifiers. Once a disc mounts, the listing combines the drive and its BDMV volume in one row.
+
+For a disc without a mounted BDMV folder, try `./uvrip scan --device /dev/disk4` with the whole optical disk. UVRIP checks the drive and media identities and asks macOS for read-only access to the raw device. It leaves mounted volumes in place. You can also open a BDMV folder or UDF image directly.
+
+Use `./uvrip rip --device /dev/disk4 --title 0 --output ./rips --read-profile standard` for direct SCSI reads with drive preparation and sector recovery. Without a profile, Mac rips use the filesystem or raw disk. For mounted optical discs, UVRIP checks drive identity and readiness on the same nonexclusive MMC connection before and after opening the playlist. The disc stays mounted and no drive software is uploaded.
+
+**Direct reads can unmount the disc.** Close other applications using it first. Direct reads, `check-drive-init`, `init-drive` and `capture-drive --pioneer-fingerprint` request exclusive IOKit access. UVRIP never forces an unmount. If the volume stays unmounted afterward, use the whole disk path or remount it in Disk Utility. Standard drive reports and scans leave mounts in place. Native Mac drive support is experimental.
+
+To build one archive for Apple Silicon and Intel, run `rustup target add aarch64-apple-darwin x86_64-apple-darwin` and then `make macos` from the repository root. The archive is `engine/target/uvrip-macos-universal.tar.gz`. This local build has no Developer ID signature or notarization.
+
 ### Preparing a drive
 
 For protected media on a recognized optical path, `rip` attempts drive preparation automatically. If no matching runtime or direct drive access is available, it can continue without setup. A busy drive, invalid path, or failed setup can stop the job.
@@ -180,7 +216,7 @@ Run `uvrip check-drive-init --device /dev/sr0 --json`. Read the final frame afte
 
 Manual initialization uses `uvrip init-drive --device /dev/sr0 --json`. The outcome `activated` indicates a completed load and status check. `already_active` means the drive reported a running program. Pioneer verifies the match during disc setup. Add `--prepare-read` with a disc loaded to run setup. Repeat disc setup after changing discs. If Pioneer reports a different runtime, power cycle the drive.
 
-Discovery needs read/write access through Windows SPTI or Linux `SG_IO`. UVRIP reserves the drive for the session, including paired Linux device nodes. Pioneer discovery may temporarily map a firmware sample. UVRIP checks each runtime’s length and hash before upload. After cancellation, check the reported stage. Never retry an upload with an uncertain outcome or resume it in another session.
+Discovery needs read/write access through Windows SPTI or Linux `SG_IO`, or exclusive IOKit access on macOS. UVRIP reserves the drive for the session, including paired Linux device nodes. Pioneer discovery may temporarily map a firmware sample. UVRIP checks each runtime’s length and hash before upload. After cancellation, check the reported stage. Never retry an upload with an uncertain outcome or resume it in another session.
 
 </details>
 
@@ -205,13 +241,15 @@ The v2 report adds `pioneer.prefix_sha256` and `pioneer.selector_sha256`. The ha
 
 ## Local keys
 
-UVRIP ships without a key database. Keep your local files outside the repository. For protected media, `rip` tries `--keydb`, then `UVRIP_KEYDB`, then the optional `UVRIP_HK_CACHE` archive, then `aacs/KEYDB.cfg` under the following directories. Missing or unmatched files can fall through to the next source.
+UVRIP ships without a key database. Keep your local files outside the repository. For protected media, `rip` tries `--keydb`, then `UVRIP_KEYDB`, then the optional `UVRIP_HK_CACHE` archive, and then searches the standard platform directories below (matching `aacs` and `KEYDB.cfg` case-insensitively and deduplicating by canonical path). Missing or unmatched files can fall through to the next source.
 
 | Platform | Search order |
 | --- | --- |
-| Windows | `%APPDATA%`, `%PROGRAMDATA%`, `%USERPROFILE%\.config` |
-| macOS | `~/Library/Preferences`, `~/.config` |
-| Linux | `$XDG_CONFIG_HOME`, `~/.config` |
+| Windows | `%APPDATA%\aacs`, `%PROGRAMDATA%\aacs`, `%USERPROFILE%\.MakeMKV`, `%USERPROFILE%\.config\aacs` |
+| macOS | `~/.MakeMKV`, `~/Library/MakeMKV`, `~/Library/Preferences/aacs`, `$XDG_CONFIG_HOME/aacs` (when absolute), `~/.config/aacs`, `/Library/Preferences/aacs` |
+| Linux | `$XDG_CONFIG_HOME/aacs` (when absolute), `~/.config/aacs`, `~/.MakeMKV`, `$XDG_CONFIG_DIRS` / `/etc/xdg/aacs` |
+
+The reader accepts LF, CRLF and CR line endings. The file limit is 128 MiB. The 64 KiB entry limit applies to matching records, including continuations. Long comments and unrelated records are skipped.
 
 Mounted-disc commands `check-keys` and `decrypt-clip` require one explicit source and skip drive initialization. See their command help and the [archive format notes](crates/disc-keys/HK-FORMAT.md) for limits.
 
@@ -231,6 +269,10 @@ jq 'select(.event == "title_selected") | .fields | {playlist, reused_scan, looku
 | Long wait before reading | `rip_started`, `title_selected`, `storage_checked`, `rip_source_opened`, `drive_prepared`, `drive_prepare_skipped` |
 | Setup or local key issue | `drive_prepare_failed`, `disc_operation_failed`, `key_source_accepted`, `key_source_rejected` |
 | Slow or interrupted clip | `clip_started`, `slow_read`, `read_retry`, `read_recovered`, `read_failed`, `clip_finished`, `clip_failed` |
+| A drive disappeared | `drive_lost`, `drive_reprepared`, `drive_recovered`, `drive_not_recovered` |
+| Position on disc | `disc_position` with `lba`, `sector_count`, `disc_sectors` and an optional `retry_lba` |
+| Optical read errors | `sector_read_failed`, `sector_retry_pass`, `sectors_recovered`, `sectors_unrecoverable`, `drive_reset` |
+| Speed during recovery | `drive_reopen`, `drive_speed`, `drive_speed_refused`, `sector_slow_stretch`, `sector_slow_stretch_ended` |
 | Repeated data errors | `unit_reread`, `unit_recovered`, `unit_rejected` |
 | Changed input | `media_changed`, `clip_changed` |
 | Final status and throughput | `mux_finished`, `rip_finished`, `rip_failed` |
@@ -241,6 +283,7 @@ jq 'select(.event == "title_selected") | .fields | {playlist, reused_scan, looku
 - `--log-file` or `UVRIP_LOG_FILE` appends to one file. Use `UVRIP_LOG_DIR` for a new log per command.
 - `--log-level` or `UVRIP_LOG_LEVEL` selects `debug` (default), `info`, `warn`, or `error`. Use `--verbose` or `UVRIP_VERBOSE=1` for live events on stderr.
 - A failure summary can show the first error, a possible cause, the last progress, and the log path. Check paths, disc labels, and clip names before sharing logs.
+- If the drive disappears during a mounted optical read, UVRIP checks for the original disc and playlist every two seconds for up to two minutes. Cancel to end the wait.
 - A mounted clip read taking at least five seconds triggers `slow_read`. Selected device errors get up to eight additional attempts over about 20 seconds of scheduled waits.
 - Rejected units can trigger four or twelve additional reads depending on the earlier reads and the data pattern. The longer schedule can read elsewhere in the clip to avoid a cached response. These waits exclude the time the drive takes to answer.
 

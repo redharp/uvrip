@@ -5,8 +5,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufWriter, Read, Seek, Write};
+use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
 
@@ -232,6 +232,68 @@ impl BdmvSource for MemoryBdmvSource {
     }
 }
 
+// Upper bound on directory entries inspected during a case-insensitive BDMV
+// fallback scan so pathological directories cannot stall lookup.
+const MAX_CASE_INSENSITIVE_SCAN_ENTRIES: usize = 16_384;
+
+#[derive(Clone, Copy)]
+enum FallbackEntryKind {
+    Dir,
+    File,
+}
+
+fn is_single_normal_component(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn find_child_case_insensitive(
+    parent: &Path,
+    target_ascii: &str,
+    kind: FallbackEntryKind,
+) -> Option<PathBuf> {
+    let entries = fs::read_dir(parent).ok()?;
+    let mut best: Option<(String, PathBuf)> = None;
+    for entry in entries.take(MAX_CASE_INSENSITIVE_SCAN_ENTRIES) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(target_ascii) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let kind_matches = match kind {
+            FallbackEntryKind::Dir => file_type.is_dir(),
+            FallbackEntryKind::File => file_type.is_file(),
+        };
+        if !kind_matches {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_name, _)| name < best_name.as_str())
+        {
+            best = Some((name.to_owned(), entry.path()));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 /// Filesystem [`BdmvSource`] reading from an unencrypted `BDMV/` directory tree.
 #[derive(Debug, Clone)]
 pub struct DirBdmvSource {
@@ -243,20 +305,144 @@ impl DirBdmvSource {
     #[must_use]
     pub fn new(root: &Path) -> Self {
         let candidate = root.join("BDMV");
-        let bdmv_root = if candidate.is_dir() {
+        let bdmv_root = if fs::symlink_metadata(&candidate)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+        {
             candidate
+        } else if let Some(found) =
+            find_child_case_insensitive(root, "BDMV", FallbackEntryKind::Dir)
+        {
+            found
         } else {
             root.to_path_buf()
         };
         Self { bdmv_root }
     }
 
-    fn read_rel(&self, folder: &str, stem: &str, ext: &str) -> Result<Vec<u8>, PipelineError> {
-        let path = self.bdmv_root.join(folder).join(format!("{stem}{ext}"));
-        fs::read(&path).map_err(|source| PipelineError::Io {
-            path: path.display().to_string(),
+    fn resolve_fallback_in_missing_folder(&self, folder: &str, filename: &str) -> Option<PathBuf> {
+        let folder_path =
+            find_child_case_insensitive(&self.bdmv_root, folder, FallbackEntryKind::Dir)?;
+        let direct = folder_path.join(filename);
+        match fs::symlink_metadata(&direct) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                return Some(direct);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => return None,
+        }
+        find_child_case_insensitive(&folder_path, filename, FallbackEntryKind::File)
+    }
+
+    fn open_rel(
+        &self,
+        folder: &str,
+        stem: &str,
+        ext: &str,
+    ) -> Result<(File, PathBuf), PipelineError> {
+        let filename = format!("{stem}{ext}");
+        if !is_single_normal_component(stem) || !is_single_normal_component(&filename) {
+            return Err(PipelineError::Io {
+                path: format!("{folder}/{filename}"),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "invalid BDMV resource name"),
+            });
+        }
+        let exact_folder = self.bdmv_root.join(folder);
+        let exact = exact_folder.join(&filename);
+        let (resolved, fallback_err) = match fs::symlink_metadata(&exact_folder) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {
+                match fs::symlink_metadata(&exact) {
+                    Ok(file_meta)
+                        if !file_meta.file_type().is_symlink()
+                            && file_meta.file_type().is_file() =>
+                    {
+                        let file = File::open(&exact).map_err(|source| PipelineError::Io {
+                            path: exact.display().to_string(),
+                            source,
+                        })?;
+                        return Ok((file, exact));
+                    }
+                    Ok(_) => {
+                        return Err(PipelineError::Io {
+                            path: exact.display().to_string(),
+                            source: io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "BDMV resource must be a non-symlink regular file",
+                            ),
+                        });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => (
+                        find_child_case_insensitive(
+                            &exact_folder,
+                            &filename,
+                            FallbackEntryKind::File,
+                        ),
+                        err,
+                    ),
+                    Err(source) => {
+                        return Err(PipelineError::Io {
+                            path: exact.display().to_string(),
+                            source,
+                        });
+                    }
+                }
+            }
+            Ok(_) => {
+                return Err(PipelineError::Io {
+                    path: exact.display().to_string(),
+                    source: io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "BDMV folder must be a non-symlink directory",
+                    ),
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (
+                self.resolve_fallback_in_missing_folder(folder, &filename),
+                err,
+            ),
+            Err(source) => {
+                return Err(PipelineError::Io {
+                    path: exact.display().to_string(),
+                    source,
+                });
+            }
+        };
+
+        let Some(resolved) = resolved else {
+            return Err(PipelineError::Io {
+                path: exact.display().to_string(),
+                source: fallback_err,
+            });
+        };
+        let meta = fs::symlink_metadata(&resolved).map_err(|source| PipelineError::Io {
+            path: resolved.display().to_string(),
             source,
-        })
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(PipelineError::Io {
+                path: exact.display().to_string(),
+                source: fallback_err,
+            });
+        }
+        let file = File::open(&resolved).map_err(|source| PipelineError::Io {
+            path: resolved.display().to_string(),
+            source,
+        })?;
+        Ok((file, resolved))
+    }
+
+    fn read_rel(&self, folder: &str, stem: &str, ext: &str) -> Result<Vec<u8>, PipelineError> {
+        let (mut file, path) = self.open_rel(folder, stem, ext)?;
+        let mut bytes = file
+            .metadata()
+            .ok()
+            .and_then(|meta| usize::try_from(meta.len()).ok())
+            .map_or_else(Vec::new, Vec::with_capacity);
+        file.read_to_end(&mut bytes)
+            .map_err(|source| PipelineError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        Ok(bytes)
     }
 }
 
@@ -282,12 +468,11 @@ impl BdmvSource for DirBdmvSource {
         on_chunk: &mut ClipChunkSink<'_>,
     ) -> Result<(), PipelineError> {
         let stem = strip_ext(clip_name, ".m2ts");
-        let path = self.bdmv_root.join("STREAM").join(format!("{stem}.m2ts"));
+        let (mut file, path) = self.open_rel("STREAM", &stem, ".m2ts")?;
         let fail = |source| PipelineError::Io {
             path: path.display().to_string(),
             source,
         };
-        let mut file = File::open(&path).map_err(fail)?;
         let total = file.metadata().map_err(fail)?.len();
         let mut buffer = vec![0; STREAM_READ_BYTES];
         let mut done = 0;

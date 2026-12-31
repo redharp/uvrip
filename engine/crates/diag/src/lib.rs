@@ -110,6 +110,13 @@ impl Event {
 
 /// Receives events from the thread it is installed on.
 pub trait Sink: Send + Sync {
+    /// Latest optical command for live displays. Hundreds of reads per second
+    /// should not create log records or evict errors from diagnostic history.
+    fn optical_read(&self, _lba: u64, _count: u32, _disc_sectors: u64, _retry_lba: Option<u64>) {}
+
+    /// Recovery can end without another optical command to clear the marker.
+    fn optical_retry_ended(&self) {}
+
     /// Lowest level this sink wants. Call sites skip building cheaper events.
     fn min_level(&self) -> Level {
         Level::Debug

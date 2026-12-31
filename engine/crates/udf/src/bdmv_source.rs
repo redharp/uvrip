@@ -5,11 +5,22 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use uvrip_bdmv_mux::pipeline::{BdmvSource, ClipChunkSink, PipelineError};
 use uvrip_bdmv_mux::ts::BDAV_PACKET_SIZE;
+use uvrip_transport::{ReadProfile, RecoveryError, TransportError};
 
+use crate::descriptors::SECTOR_SIZE;
 use crate::error::UdfError;
+pub use crate::volume::ChunkRereadAction;
 use crate::volume::{SectorReader, UdfDirEntry, UdfFileMeta, UdfVolume};
 
 const MAX_AACS_UNIT_KEY_BYTES: u64 = 1024 * 1024;
+/// Blu-ray AACS aligned unit size (6144 bytes = 3 optical sectors = 32 BDAV packets).
+const AACS_UNIT_BYTES: usize = 3 * SECTOR_SIZE;
+
+const _: () = assert!(AACS_UNIT_BYTES == 6144 && AACS_UNIT_BYTES.is_multiple_of(BDAV_PACKET_SIZE));
+
+/// Policy callback invoked when a streaming clip consumer rejects a chunk.
+pub type ChunkRereadPolicy<'a> =
+    dyn FnMut(&PipelineError, usize, u64, u64) -> Result<ChunkRereadAction, PipelineError> + 'a;
 
 /// Bounded AACS metadata extracted directly from a raw UDF volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +39,7 @@ pub struct UdfAacsMetadata {
 #[derive(Debug)]
 pub struct UdfBdmvSource<R: SectorReader> {
     volume: Mutex<UdfVolume<R>>,
+    stream_chunk_sectors: Option<u32>,
 }
 
 impl<R: SectorReader> UdfBdmvSource<R> {
@@ -36,12 +48,28 @@ impl<R: SectorReader> UdfBdmvSource<R> {
     pub const fn new(volume: UdfVolume<R>) -> Self {
         Self {
             volume: Mutex::new(volume),
+            stream_chunk_sectors: None,
         }
     }
 
     /// Opens a UDF volume from `reader` and wraps it as a [`UdfBdmvSource`].
     pub fn open(reader: R) -> Result<Self, UdfError> {
         Ok(Self::new(UdfVolume::open(reader)?))
+    }
+
+    /// Applies `profile`'s sector chunk size to [`BdmvSource::stream_m2ts`] reads
+    /// while preserving `AACS_UNIT_BYTES` (6144 B) chunk alignment for downstream
+    /// decryption and demuxing.
+    #[must_use]
+    pub const fn with_read_profile(mut self, profile: ReadProfile) -> Self {
+        self.stream_chunk_sectors = Some(profile.chunk_sectors());
+        self
+    }
+
+    /// Returns the configured sector chunk size for `.m2ts` streaming, if set.
+    #[must_use]
+    pub const fn stream_chunk_sectors(&self) -> Option<u32> {
+        self.stream_chunk_sectors
     }
 
     /// Returns a mutable reference to the underlying [`UdfVolume`].
@@ -210,6 +238,46 @@ impl<R: SectorReader> UdfBdmvSource<R> {
         }))
     }
 
+    /// Streams `BDMV/STREAM/<clip_name>.m2ts` in `AACS_UNIT_BYTES`-aligned chunks,
+    /// consulting `on_reread(&error, attempt, chunk_start, clip_total)` whenever
+    /// `on_chunk` rejects a chunk.
+    pub fn stream_m2ts_with_reread(
+        &self,
+        clip_name: &str,
+        on_chunk: &mut ClipChunkSink<'_>,
+        on_reread: &mut ChunkRereadPolicy<'_>,
+    ) -> Result<(), PipelineError> {
+        // Default chunk size (384 sectors = 768 KiB) aligns to both BDAV packets and AACS units.
+        const DEFAULT_CHUNK_BYTES: usize = 4096 * BDAV_PACKET_SIZE;
+        let read_chunk_bytes = self
+            .stream_chunk_sectors
+            .map_or(DEFAULT_CHUNK_BYTES, |sectors| {
+                (sectors.max(1) as usize) * SECTOR_SIZE
+            });
+        let stem = strip_ext(clip_name, ".m2ts");
+        let relative = format!("STREAM/{stem}.m2ts");
+        let primary = format!("BDMV/{relative}");
+        let mut volume = self.lock_volume();
+        for path in [&primary, &relative] {
+            let mut received_chunk = false;
+            let result = volume.visit_file_chunks(
+                path,
+                read_chunk_bytes,
+                AACS_UNIT_BYTES,
+                |error| map_udf_error(path.clone(), error),
+                &mut *on_reread,
+                |bytes, done, total| {
+                    received_chunk = true;
+                    on_chunk(bytes, done, total)
+                },
+            );
+            if received_chunk || !matches!(result, Err(PipelineError::MissingResource(_))) {
+                return result;
+            }
+        }
+        Err(PipelineError::MissingResource(relative))
+    }
+
     fn lock_volume(&self) -> MutexGuard<'_, UdfVolume<R>> {
         self.volume.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -227,18 +295,10 @@ impl<R: SectorReader> UdfBdmvSource<R> {
         let mut vol = self.lock_volume();
         match vol.read_file(&bdmv_path) {
             Ok(bytes) => Ok(bytes),
-            Err(UdfError::FileNotFound(_)) => match vol.read_file(&rel_path) {
-                Ok(bytes) => Ok(bytes),
-                Err(UdfError::FileNotFound(_)) => Err(PipelineError::MissingResource(rel_path)),
-                Err(err) => Err(PipelineError::Io {
-                    path: rel_path,
-                    source: std::io::Error::other(err.to_string()),
-                }),
-            },
-            Err(err) => Err(PipelineError::Io {
-                path: bdmv_path,
-                source: std::io::Error::other(err.to_string()),
-            }),
+            Err(UdfError::FileNotFound(_)) => vol
+                .read_file(&rel_path)
+                .map_err(|err| map_udf_error(rel_path, err)),
+            Err(err) => Err(map_udf_error(bdmv_path, err)),
         }
     }
 }
@@ -261,34 +321,53 @@ impl<R: SectorReader> BdmvSource for UdfBdmvSource<R> {
         clip_name: &str,
         on_chunk: &mut ClipChunkSink<'_>,
     ) -> Result<(), PipelineError> {
-        // A chunk boundary is both a BDAV packet boundary and a UDF sector boundary.
-        const CHUNK_BYTES: usize = 4096 * BDAV_PACKET_SIZE;
-        let stem = strip_ext(clip_name, ".m2ts");
-        let relative = format!("STREAM/{stem}.m2ts");
-        let primary = format!("BDMV/{relative}");
-        let mut volume = self.lock_volume();
-        for path in [&primary, &relative] {
-            let mut received_chunk = false;
-            let result = volume.visit_file_chunks(
-                path,
-                CHUNK_BYTES,
-                |error| match error {
-                    UdfError::FileNotFound(_) => PipelineError::MissingResource(path.clone()),
-                    other => PipelineError::Io {
-                        path: path.clone(),
-                        source: std::io::Error::other(other),
-                    },
+        self.stream_m2ts_with_reread(
+            clip_name,
+            on_chunk,
+            &mut |error, attempt, _, _| match error {
+                PipelineError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    let Some(delay) = BAD_DATA_REREAD_DELAYS.get(attempt).copied() else {
+                        return Ok(ChunkRereadAction::Stop);
+                    };
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    Ok(ChunkRereadAction::Retry { seek_away: None })
+                }
+                _ => Ok(ChunkRereadAction::Stop),
+            },
+        )
+    }
+}
+
+/// Waits before each fresh read of a clip chunk whose bytes the consumer rejected.
+///
+/// A consumer asks for a fresh read by failing the chunk with an I/O error of kind
+/// [`std::io::ErrorKind::InvalidData`].
+pub const BAD_DATA_REREAD_DELAYS: [std::time::Duration; 4] = [
+    std::time::Duration::ZERO,
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+];
+
+fn map_udf_error(path: String, error: UdfError) -> PipelineError {
+    match error {
+        UdfError::FileNotFound(_) => PipelineError::MissingResource(path),
+        UdfError::Transport {
+            source:
+                RecoveryError::Transport {
+                    error: TransportError::Cancelled,
+                    ..
                 },
-                |bytes, done, total| {
-                    received_chunk = true;
-                    on_chunk(bytes, done, total)
-                },
-            );
-            if received_chunk || !matches!(result, Err(PipelineError::MissingResource(_))) {
-                return result;
-            }
-        }
-        Err(PipelineError::MissingResource(relative))
+            ..
+        } => PipelineError::Cancelled,
+        other => PipelineError::Io {
+            path,
+            source: std::io::Error::other(other),
+        },
     }
 }
 

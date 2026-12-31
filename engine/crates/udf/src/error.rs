@@ -1,7 +1,7 @@
 //! Error types for the pure-Rust UDF 1.02–2.60 filesystem reader.
 
 use thiserror::Error;
-use uvrip_transport::{RecoveryError, TransportError};
+use uvrip_transport::RecoveryError;
 
 /// Errors returned while opening, traversing, or reading a UDF volume.
 #[derive(Debug, Error)]
@@ -106,12 +106,27 @@ pub enum UdfError {
 }
 
 impl UdfError {
+    /// Returns `true` when this error is a fatal transport failure (drive lost,
+    /// cancellation, identity change, reset limit exceeded, etc.) that must
+    /// propagate verbatim rather than triggering fallback probes or being
+    /// replaced by a generic descriptor error.
+    #[must_use]
+    pub const fn is_fatal_transport(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport {
+                source: RecoveryError::Transport { .. },
+                ..
+            }
+        )
+    }
+
     /// Returns `true` when this error indicates a localized media or descriptor
     /// failure that can be retried transparently against the Metadata Mirror (`FT=251`).
     ///
     /// Logical lookup errors (`FileNotFound`, `NotADirectory`, `IsADirectory`)
-    /// and fatal session transport errors (`Cancelled`, `IdentityChanged`,
-    /// `ResetLimitExceeded`) are never masked by mirror failover.
+    /// and all fatal transport errors (`RecoveryError::Transport { .. }`) are
+    /// never masked by mirror failover.
     #[must_use]
     pub const fn is_metadata_failover_eligible(&self) -> bool {
         match self {
@@ -125,15 +140,9 @@ impl UdfError {
             | Self::InvalidExtent(_)
             | Self::UnsupportedAllocationDescriptorType(_)
             | Self::AedChainLimitExceeded => true,
-            Self::Transport { source, .. } => !matches!(
-                source,
-                RecoveryError::Transport {
-                    error: TransportError::Cancelled
-                        | TransportError::IdentityChanged
-                        | TransportError::ResetLimitExceeded,
-                    ..
-                }
-            ),
+            Self::Transport { source, .. } => {
+                matches!(source, RecoveryError::UnrecoverableSector { .. })
+            }
             Self::MissingDescriptor(_)
             | Self::UnsupportedBlockSize(_)
             | Self::InvalidPartitionReference(_)

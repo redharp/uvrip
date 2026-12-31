@@ -275,6 +275,27 @@ fn reads_testgen_udf250_volume_via_slice_and_file_readers() {
         std::process::id()
     ));
     fs::write(&iso_path, &iso).expect("write temporary ISO");
+    // Device metadata may describe a zero-length file. The OS-reported capacity
+    // must bound reads even if the backing object would return more data.
+    let mut device = FileSectorReader::with_sector_count(fs::File::open(&iso_path).unwrap(), 257);
+    assert_eq!(
+        device.read_sector(256).unwrap(),
+        iso[256 * SECTOR_SIZE..257 * SECTOR_SIZE]
+    );
+    assert!(matches!(
+        device.read_sector(257),
+        Err(UdfError::OutOfBounds { .. })
+    ));
+    let mut device = device.with_max_chunk_sectors(1);
+    assert_eq!(
+        device.read_sectors(255, 2).unwrap(),
+        iso[255 * SECTOR_SIZE..257 * SECTOR_SIZE]
+    );
+    assert!(matches!(
+        device.read_sectors(256, 2),
+        Err(UdfError::OutOfBounds { lba: 257, .. })
+    ));
+    drop(device);
     let file_reader = FileSectorReader::open(&iso_path).expect("open FileSectorReader");
     let mut bdmv_src = UdfBdmvSource::open(file_reader).expect("open UdfBdmvSource");
 
@@ -1320,4 +1341,752 @@ fn udf_read_aacs_metadata_handles_unencrypted_primary_duplicate_and_bd_plus() {
         .expect("read bdsvm")
         .expect("bdsvm metadata present");
     assert!(bdsvm_meta.has_bd_plus);
+}
+
+struct RecordingTransport {
+    iso: Vec<u8>,
+    requests: Vec<(u64, u32)>,
+}
+
+impl OpticalReadTransport for RecordingTransport {
+    fn read_sectors(
+        &mut self,
+        lba: u64,
+        sector_count: u32,
+        _flags: ReadFlags,
+    ) -> Result<RawReadOutcome, TransportError> {
+        self.requests.push((lba, sector_count));
+        let start = (lba as usize) * SECTOR_SIZE;
+        let len = (sector_count as usize) * SECTOR_SIZE;
+        let data = self.iso[start..start + len].to_vec();
+        Ok(RawReadOutcome {
+            bytes_transferred: data.len(),
+            data,
+            csw_residual: 0,
+        })
+    }
+
+    fn set_speed(&mut self, _preset: SpeedPreset) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn displacement_seek(&mut self, _target_lba: u64) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn reset_handle(&mut self) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn verify_identity(&mut self) -> Result<bool, TransportError> {
+        Ok(true)
+    }
+}
+
+#[test]
+fn udf_bdmv_source_read_profile_caps_transport_chunks_and_preserves_aacs_alignment() {
+    // Regression: chunk_sectors = 16 (not divisible by 3 sectors / 6144 B AACS unit)
+    // and chunk_sectors = 1 (< 1 AACS unit) must still issue <= chunk_sectors transport
+    // reads while delivering exact 6144-byte AACS-aligned chunks to stream_m2ts.
+    use uvrip_bdmv_mux::pipeline::BdmvSource;
+    use uvrip_transport::{ReadCommand, ReadProfile};
+
+    const AACS_UNIT_BYTES: usize = 6144;
+
+    // 60 sectors = 122,880 bytes = 20 AACS units (6144 B each).
+    let clip: Vec<u8> = (0..(60 * SECTOR_SIZE))
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8)
+        .collect();
+    let mut builder = Udf250Builder::new("CHUNK_PROFILE_TEST");
+    builder.add_file("BDMV/STREAM/00001.m2ts", clip.clone());
+    let vol = builder.build();
+    let iso = flatten_udf_volume(&vol);
+    let total_sectors = u64::from(vol.total_sectors);
+
+    // Case 1: Compact profile (16 sectors — not a multiple of 3).
+    let compact = ReadProfile::COMPACT;
+    let reader = TransportSectorReader::from_transport(
+        RecordingTransport {
+            iso: iso.clone(),
+            requests: Vec::new(),
+        },
+        NoopIntegrityVerifier,
+        compact.recovery_config(),
+        Some(total_sectors),
+    );
+    let mut src = UdfBdmvSource::open(reader)
+        .expect("open transport UDF")
+        .with_read_profile(compact);
+    assert_eq!(src.stream_chunk_sectors(), Some(16));
+    src.volume_mut()
+        .reader_mut()
+        .inner_mut()
+        .transport_mut()
+        .requests
+        .clear();
+
+    let mut collected = Vec::new();
+    let mut chunk_sizes = Vec::new();
+    src.stream_m2ts("00001", &mut |chunk, done, total| {
+        assert_ne!(chunk.len(), 0);
+        assert_eq!(chunk.len() % AACS_UNIT_BYTES, 0);
+        collected.extend_from_slice(chunk);
+        chunk_sizes.push(chunk.len());
+        assert_eq!(done, collected.len() as u64);
+        assert_eq!(total, clip.len() as u64);
+        Ok(())
+    })
+    .expect("stream compact clip");
+    assert_eq!(collected, clip);
+    assert!(chunk_sizes.len() >= 3);
+
+    let reqs = &src
+        .volume_mut()
+        .reader_mut()
+        .inner_mut()
+        .transport_mut()
+        .requests;
+    assert_ne!(reqs.len(), 0);
+    assert!(reqs.iter().all(|&(_, count)| (1..=16).contains(&count)));
+    assert!(reqs.iter().any(|&(_, count)| count == 16));
+
+    // Case 2: 1-sector profile (< 1 AACS unit) merges 3 reads per 6144 B delivery.
+    let single = ReadProfile::new(ReadCommand::Read12, 1).unwrap();
+    let mut single_src = UdfBdmvSource::open(TransportSectorReader::from_transport(
+        RecordingTransport {
+            iso: iso.clone(),
+            requests: Vec::new(),
+        },
+        NoopIntegrityVerifier,
+        single.recovery_config(),
+        Some(total_sectors),
+    ))
+    .expect("open 1-sector UDF")
+    .with_read_profile(single);
+    single_src
+        .volume_mut()
+        .reader_mut()
+        .inner_mut()
+        .transport_mut()
+        .requests
+        .clear();
+    let mut single_collected = Vec::new();
+    single_src
+        .stream_m2ts("00001", &mut |chunk, _, _| {
+            assert_eq!(chunk.len(), AACS_UNIT_BYTES);
+            single_collected.extend_from_slice(chunk);
+            Ok(())
+        })
+        .expect("stream 1-sector clip");
+    assert_eq!(single_collected, clip);
+    assert!(single_src
+        .volume_mut()
+        .reader_mut()
+        .inner_mut()
+        .transport_mut()
+        .requests
+        .iter()
+        .all(|&(_, count)| count == 1));
+}
+
+#[test]
+fn file_sector_reader_with_max_chunk_sectors_streams_aacs_aligned_chunks() {
+    // Regression: FileSectorReader::with_max_chunk_sectors caps underlying file reads while
+    // UdfBdmvSource::with_read_profile delivers AACS_UNIT_BYTES-aligned chunks byte-for-byte.
+    use uvrip_bdmv_mux::pipeline::BdmvSource;
+    use uvrip_transport::ReadProfile;
+
+    const AACS_UNIT_BYTES: usize = 6144;
+    static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let clip: Vec<u8> = (0..(60 * SECTOR_SIZE))
+        .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    let mut builder = Udf250Builder::new("FILE_CHUNK_PROFILE");
+    builder.add_file("BDMV/STREAM/00001.m2ts", clip.clone());
+    let iso = flatten_udf_volume(&builder.build());
+
+    let compact = ReadProfile::COMPACT;
+    let id = FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let iso_path = std::env::temp_dir().join(format!(
+        "uvrip-udf-chunk-profile-test-{}-{id}.iso",
+        std::process::id()
+    ));
+    fs::write(&iso_path, &iso).expect("write temp ISO");
+    let file_reader = FileSectorReader::open(&iso_path)
+        .expect("open FileSectorReader")
+        .with_max_chunk_sectors(compact.chunk_sectors());
+    assert_eq!(file_reader.max_chunk_sectors(), Some(16));
+    let file_src = UdfBdmvSource::open(file_reader)
+        .expect("open file UdfBdmvSource")
+        .with_read_profile(compact);
+    let mut file_collected = Vec::new();
+    file_src
+        .stream_m2ts("00001", &mut |chunk, _, _| {
+            assert_eq!(chunk.len() % AACS_UNIT_BYTES, 0);
+            file_collected.extend_from_slice(chunk);
+            Ok(())
+        })
+        .expect("stream file clip");
+    let _ = fs::remove_file(&iso_path);
+    assert_eq!(file_collected, clip);
+}
+
+#[test]
+fn a_chunk_rejected_as_bad_data_is_read_again_and_other_errors_are_not() {
+    use uvrip_bdmv_mux::pipeline::{BdmvSource as _, PipelineError};
+
+    let clip: Vec<u8> = (0..(60 * SECTOR_SIZE))
+        .map(|i| ((i.wrapping_mul(29) ^ (i >> 5)) & 0xff) as u8)
+        .collect();
+    let mut builder = Udf250Builder::new("REREAD_BAD_DATA");
+    builder.add_file("BDMV/STREAM/00001.m2ts", clip.clone());
+    let iso = flatten_udf_volume(&builder.build());
+    let src = UdfBdmvSource::open(SliceSectorReader::new(&iso)).expect("open source");
+    let reject = |kind| PipelineError::Io {
+        path: "00001".to_owned(),
+        source: std::io::Error::new(kind, "rejected"),
+    };
+
+    // The first two offers of the first chunk are rejected as bad data.
+    let mut offers = Vec::new();
+    let mut collected = Vec::new();
+    src.stream_m2ts("00001", &mut |chunk, done, _| {
+        offers.push(done);
+        if offers.len() <= 2 {
+            return Err(reject(std::io::ErrorKind::InvalidData));
+        }
+        collected.extend_from_slice(chunk);
+        Ok(())
+    })
+    .expect("the third read is accepted");
+    assert_eq!(collected, clip);
+    assert_eq!(offers[0], offers[1]);
+    assert_eq!(offers[1], offers[2]);
+
+    // Any other failure ends the stream at once.
+    let mut offers = 0;
+    let error = src
+        .stream_m2ts("00001", &mut |_, _, _| {
+            offers += 1;
+            Err(reject(std::io::ErrorKind::Other))
+        })
+        .unwrap_err();
+    assert!(matches!(error, PipelineError::Io { .. }));
+    assert_eq!(offers, 1);
+}
+
+#[test]
+fn a_rejected_chunk_retries_a_transient_read_but_propagates_fatal_session_errors() {
+    use std::cell::Cell;
+    use uvrip_bdmv_mux::pipeline::{BdmvSource as _, PipelineError};
+    use uvrip_transport::RecoveryError;
+
+    struct FaultOnce<'a> {
+        image: SliceSectorReader<'a>,
+        next_error: &'a Cell<Option<UdfError>>,
+    }
+
+    impl SectorReader for FaultOnce<'_> {
+        fn read_sector(&mut self, lba: u64) -> Result<[u8; SECTOR_SIZE], UdfError> {
+            if let Some(error) = self.next_error.take() {
+                return Err(error);
+            }
+            self.image.read_sector(lba)
+        }
+
+        fn sector_count(&self) -> Option<u64> {
+            self.image.sector_count()
+        }
+    }
+
+    let mut builder = Udf250Builder::new("REREAD_FAILURE");
+    let clip = vec![42; 3 * SECTOR_SIZE];
+    builder.add_file("BDMV/STREAM/00001.m2ts", clip.clone());
+    let iso = flatten_udf_volume(&builder.build());
+    let stream = |fault| {
+        let next_error = Cell::new(None);
+        let source = UdfBdmvSource::open(FaultOnce {
+            image: SliceSectorReader::new(&iso),
+            next_error: &next_error,
+        })
+        .unwrap();
+        let mut pending = Some(fault);
+        let mut accepted = Vec::new();
+        source.stream_m2ts("00001", &mut |bytes, _, _| {
+            if let Some(error) = pending.take() {
+                next_error.set(Some(error));
+                return Err(PipelineError::Io {
+                    path: "00001".into(),
+                    source: std::io::ErrorKind::InvalidData.into(),
+                });
+            }
+            accepted.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        Ok(accepted)
+    };
+    let fatal = |error| UdfError::Transport {
+        lba: 12,
+        source: RecoveryError::Transport {
+            error,
+            stats: Box::default(),
+        },
+    };
+    assert!(matches!(
+        stream(fatal(TransportError::Cancelled)),
+        Err(PipelineError::Cancelled)
+    ));
+    let failed = TransportError::Io("reopen failed".into());
+    let Err(PipelineError::Io { source, .. }) = stream(fatal(failed.clone())) else {
+        panic!("expected the failed reopen");
+    };
+    assert!(matches!(
+        source.get_ref().and_then(|e| e.downcast_ref::<UdfError>()),
+        Some(UdfError::Transport { source: RecoveryError::Transport { error, .. }, .. }) if error == &failed
+    ));
+    let recovered = stream(UdfError::SectorRead {
+        lba: 12,
+        reason: "temporary read error".into(),
+    })
+    .unwrap();
+    assert_eq!(recovered, clip);
+}
+
+#[derive(Debug)]
+struct TargetedFaultReader<'a> {
+    inner: SliceSectorReader<'a>,
+    fault_lba: u64,
+    fault: Option<TransportError>,
+    read_lbas: Vec<u64>,
+}
+
+impl SectorReader for TargetedFaultReader<'_> {
+    fn read_sector(&mut self, lba: u64) -> Result<[u8; SECTOR_SIZE], UdfError> {
+        use uvrip_transport::RecoveryError;
+        self.read_lbas.push(lba);
+        if lba == self.fault_lba {
+            if let Some(error) = self.fault.clone() {
+                return Err(UdfError::Transport {
+                    lba,
+                    source: RecoveryError::Transport {
+                        error,
+                        stats: Box::default(),
+                    },
+                });
+            }
+        }
+        self.inner.read_sector(lba)
+    }
+
+    fn sector_count(&self) -> Option<u64> {
+        self.inner.sector_count()
+    }
+}
+
+#[test]
+fn fatal_transport_errors_propagate_verbatim_across_vds_metadata_and_read_mpls() {
+    // Regression: DriveLost(6) and Cancelled during Main VDS, FT=250 metadata,
+    // and BdmvSource::read_mpls must never be masked by Reserve VDS / FT=251
+    // failover or stringified into opaque PipelineError::Io.
+    use uvrip_bdmv_mux::pipeline::{BdmvSource as _, PipelineError};
+    use uvrip_transport::RecoveryError;
+
+    let mut builder = Udf250Builder::new("FATAL_PROPAGATION");
+    builder.add_file("BDMV/PLAYLIST/00800.mpls", b"MPLS0300_TEST".to_vec());
+    let udf_vol = builder.build();
+    let iso = flatten_udf_volume(&udf_vol);
+
+    // 1. Main VDS read errors (DriveLost(6) and Cancelled) must propagate verbatim
+    // without touching Reserve VDS or returning UdfError::VdsUnavailable.
+    for expected in [TransportError::DriveLost(6), TransportError::Cancelled] {
+        let reader = TargetedFaultReader {
+            inner: SliceSectorReader::new(&iso),
+            fault_lba: u64::from(MVDS_START_LBA),
+            fault: Some(expected.clone()),
+            read_lbas: Vec::new(),
+        };
+        let err = UdfVolume::open(reader).expect_err("Main VDS fatal transport must fail open");
+        assert!(
+            matches!(
+                err,
+                UdfError::Transport {
+                    lba,
+                    source: RecoveryError::Transport { ref error, .. },
+                } if lba == u64::from(MVDS_START_LBA) && *error == expected
+            ),
+            "expected verbatim {expected:?}, got {err:?}"
+        );
+    }
+
+    // 2. FT=250 metadata read errors (DriveLost(6) and Cancelled) must propagate
+    // verbatim without falling over to FT=251 mirror.
+    let meta_block_1 = u64::from(udf_vol.metadata_main_data_lba + 1);
+    let mirror_block_1 = u64::from(udf_vol.metadata_mirror_data_lba + 1);
+    for expected in [TransportError::DriveLost(6), TransportError::Cancelled] {
+        let reader = TargetedFaultReader {
+            inner: SliceSectorReader::new(&iso),
+            fault_lba: meta_block_1,
+            fault: Some(expected.clone()),
+            read_lbas: Vec::new(),
+        };
+        let mut vol = UdfVolume::open(reader).expect("open succeeds on FSD block 0");
+        let err = vol
+            .read_file("BDMV/PLAYLIST/00800.mpls")
+            .expect_err("FT=250 fatal transport must fail read_file");
+        assert!(
+            matches!(
+                err,
+                UdfError::Transport {
+                    lba,
+                    source: RecoveryError::Transport { ref error, .. },
+                } if lba == meta_block_1 && *error == expected
+            ),
+            "expected verbatim {expected:?}, got {err:?}"
+        );
+        assert!(!vol.metadata_failover_used());
+        assert!(
+            !vol.reader().read_lbas.contains(&mirror_block_1),
+            "mirror block {mirror_block_1} must not be read after fatal {expected:?}"
+        );
+    }
+
+    // 3. UdfBdmvSource::read_mpls maps Cancelled -> PipelineError::Cancelled and
+    // preserves structured UdfError::Transport(DriveLost(6)) inside PipelineError::Io.
+    {
+        let reader = TargetedFaultReader {
+            inner: SliceSectorReader::new(&iso),
+            fault_lba: meta_block_1,
+            fault: Some(TransportError::Cancelled),
+            read_lbas: Vec::new(),
+        };
+        let src = UdfBdmvSource::open(reader).expect("open source for cancel");
+        assert!(matches!(
+            src.read_mpls("00800.mpls"),
+            Err(PipelineError::Cancelled)
+        ));
+    }
+    {
+        let reader = TargetedFaultReader {
+            inner: SliceSectorReader::new(&iso),
+            fault_lba: meta_block_1,
+            fault: Some(TransportError::DriveLost(6)),
+            read_lbas: Vec::new(),
+        };
+        let src = UdfBdmvSource::open(reader).expect("open source for DriveLost");
+        let Err(PipelineError::Io { path, source }) = src.read_mpls("00800.mpls") else {
+            panic!("expected structured PipelineError::Io for DriveLost(6)");
+        };
+        assert_eq!(path, "BDMV/PLAYLIST/00800.mpls");
+        assert!(matches!(
+            source.get_ref().and_then(|e| e.downcast_ref::<UdfError>()),
+            Some(UdfError::Transport {
+                source: RecoveryError::Transport {
+                    error: TransportError::DriveLost(6),
+                    ..
+                },
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn file_sector_reader_raw_device_default_chunk_cap_and_override_on_large_clip() {
+    // Regression: raw device FileSectorReader::with_sector_count defaults to a safe
+    // chunk cap (64 sectors = 128 KiB, well below 768 KiB) while preserving
+    // with_max_chunk_sectors overrides and rejecting Linux char devices cleanly.
+    use uvrip_bdmv_mux::pipeline::BdmvSource as _;
+    use uvrip_udf::DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS;
+
+    static LARGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    // 402 sectors = 823,296 bytes (> 768 KiB default stream chunk, exact multiple of 6144 B).
+    let clip: Vec<u8> = (0..(402 * SECTOR_SIZE))
+        .map(|i| ((i.wrapping_mul(19) ^ (i >> 5)) & 0xff) as u8)
+        .collect();
+    let mut builder = Udf250Builder::new("RAW_CAP_LARGE");
+    builder.add_file("BDMV/STREAM/00001.m2ts", clip.clone());
+    let vol = builder.build();
+    let iso = flatten_udf_volume(&vol);
+    let total_sectors = u64::from(vol.total_sectors);
+
+    let id = LARGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let iso_path = std::env::temp_dir().join(format!(
+        "uvrip-udf-raw-cap-test-{}-{id}.iso",
+        std::process::id()
+    ));
+    fs::write(&iso_path, &iso).expect("write temp large ISO");
+
+    // Regular image file defaults to uncapped reads.
+    let regular = FileSectorReader::open(&iso_path).expect("open regular ISO");
+    assert_eq!(regular.max_chunk_sectors(), None);
+    drop(regular);
+
+    // Raw device constructor applies the safe default chunk cap and reads >768 KiB cleanly.
+    let raw = FileSectorReader::with_sector_count(
+        fs::File::open(&iso_path).expect("open raw handle"),
+        total_sectors,
+    );
+    assert_eq!(
+        raw.max_chunk_sectors(),
+        Some(DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS)
+    );
+    let src = UdfBdmvSource::open(raw).expect("open raw UdfBdmvSource");
+    let mut streamed = Vec::new();
+    src.stream_m2ts("00001", &mut |chunk, _, _| {
+        streamed.extend_from_slice(chunk);
+        Ok(())
+    })
+    .expect("stream >768 KiB clip with default raw cap");
+    assert_eq!(streamed, clip);
+
+    // Explicit override via with_max_chunk_sectors is preserved.
+    let overridden = FileSectorReader::with_sector_count(
+        fs::File::open(&iso_path).expect("open overridden raw handle"),
+        total_sectors,
+    )
+    .with_max_chunk_sectors(128);
+    assert_eq!(overridden.max_chunk_sectors(), Some(128));
+    drop(overridden);
+
+    let _ = fs::remove_file(&iso_path);
+
+    // On Linux, opening a non-seekable character device fails cleanly with InvalidInput
+    // instead of ESPIPE during later seeking, and wrapping a non-regular File sets the raw cap.
+    #[cfg(target_os = "linux")]
+    {
+        let err = FileSectorReader::open("/dev/null").expect_err("char device must be rejected");
+        assert!(matches!(
+            err,
+            UdfError::Io { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        let non_reg =
+            FileSectorReader::new(fs::File::open("/dev/zero").expect("open /dev/zero")).unwrap();
+        assert_eq!(
+            non_reg.max_chunk_sectors(),
+            Some(DEFAULT_RAW_DEVICE_MAX_CHUNK_SECTORS)
+        );
+    }
+}
+
+#[test]
+fn transport_sector_reader_from_transport_forwards_disc_sectors_for_clamping() {
+    // Regression: TransportSectorReader::from_transport(..., Some(total)) must
+    // forward total to RecoveringReader::with_disc_sectors so ECC block retries
+    // near the end of the disc stay clamped within disc bounds.
+    use uvrip_transport::PersistentRetry;
+
+    struct BoundedRetryTransport {
+        total_sectors: u64,
+        fail_lba: u64,
+        reads: Vec<(u64, u32)>,
+    }
+
+    impl OpticalReadTransport for BoundedRetryTransport {
+        fn read_sectors(
+            &mut self,
+            lba: u64,
+            sector_count: u32,
+            _flags: ReadFlags,
+        ) -> Result<RawReadOutcome, TransportError> {
+            self.reads.push((lba, sector_count));
+            assert!(
+                lba + u64::from(sector_count) <= self.total_sectors,
+                "RecoveringReader read past disc_sectors={} at {lba}+{sector_count}",
+                self.total_sectors
+            );
+            // Fail single-sector reads at fail_lba so recovery reaches pass 2's whole-ECC-block
+            // retry (`block_start = 96`), which clamps to `[96..100)` only when `disc_sectors` is set.
+            if lba == self.fail_lba && sector_count == 1 {
+                return Err(TransportError::Sense(SenseCode::UNRECOVERED_READ_ERROR));
+            }
+            let data = vec![0xA5u8; (sector_count as usize) * SECTOR_SIZE];
+            Ok(RawReadOutcome {
+                bytes_transferred: data.len(),
+                data,
+                csw_residual: 0,
+            })
+        }
+
+        fn set_speed(&mut self, _preset: SpeedPreset) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn displacement_seek(&mut self, _target_lba: u64) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn reset_handle(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn verify_identity(&mut self) -> Result<bool, TransportError> {
+            Ok(true)
+        }
+    }
+
+    // 100 sectors with ecc_block_sectors = 32: LBA 98 sits inside block [96..128),
+    // which must clamp to [96..100) (4 sectors) once disc_sectors = Some(100) is forwarded.
+    let total_sectors = 100u64;
+    let config = RecoveryConfig {
+        chunk_sectors: 16,
+        ecc_block_sectors: 32,
+        max_retries: 2,
+        persistent: Some(PersistentRetry {
+            max_passes: 4,
+            spot_budget: std::time::Duration::from_secs(5),
+            session_budget: std::time::Duration::from_secs(5),
+            far_read_sectors: 8,
+            far_read_distance_sectors: 64,
+            rest: std::time::Duration::ZERO,
+            reopen_after_passes: 10,
+            max_reopens: 0,
+            slow_stretch_sectors: 0,
+        }),
+        ..RecoveryConfig::default()
+    };
+
+    let mut reader = TransportSectorReader::from_transport(
+        BoundedRetryTransport {
+            total_sectors,
+            fail_lba: 98,
+            reads: Vec::new(),
+        },
+        NoopIntegrityVerifier,
+        config,
+        Some(total_sectors),
+    );
+    let sector = reader
+        .read_sector(98)
+        .expect("clamped ECC block retry should recover LBA 98 within disc bounds");
+    assert_eq!(sector, [0xA5u8; SECTOR_SIZE]);
+    assert!(
+        reader
+            .inner()
+            .transport()
+            .reads
+            .iter()
+            .any(|&(lba, count)| lba == 96 && count == 4),
+        "expected clamped ECC retry read at 96+4, saw {:?}",
+        reader.inner().transport().reads
+    );
+}
+
+#[test]
+fn stream_m2ts_with_reread_supports_seek_away_cancel_and_stop() {
+    // Regression: UdfBdmvSource::stream_m2ts_with_reread performs seek-away reads
+    // before re-reading a rejected chunk, propagates cancellation returned from
+    // on_reread immediately, and stops cleanly on ChunkRereadAction::Stop.
+    use uvrip_bdmv_mux::pipeline::PipelineError;
+    use uvrip_transport::ReadProfile;
+    use uvrip_udf::ChunkRereadAction;
+
+    // 48 sectors = 98,304 bytes = 16 AACS units.
+    let clip: Vec<u8> = (0..(48 * SECTOR_SIZE))
+        .map(|i| ((i.wrapping_mul(13) ^ (i >> 4)) & 0xff) as u8)
+        .collect();
+    let mut builder = Udf250Builder::new("REREAD_SEEK_AWAY");
+    builder.add_file("BDMV/STREAM/00001.m2ts", clip.clone());
+    let vol = builder.build();
+    let iso = flatten_udf_volume(&vol);
+
+    let reader = TransportSectorReader::from_transport(
+        RecordingTransport {
+            iso,
+            requests: Vec::new(),
+        },
+        NoopIntegrityVerifier,
+        ReadProfile::COMPACT.recovery_config(),
+        Some(u64::from(vol.total_sectors)),
+    );
+    let mut src = UdfBdmvSource::open(reader)
+        .expect("open UDF")
+        .with_read_profile(ReadProfile::COMPACT);
+    src.volume_mut()
+        .reader_mut()
+        .inner_mut()
+        .transport_mut()
+        .requests
+        .clear();
+
+    // Case 1: Reject the first chunk once, request seek-away to byte offset 32*2048 (16 KiB).
+    let mut rejected_once = false;
+    let mut seen_reread_args = Vec::new();
+    let mut collected = Vec::new();
+    src.stream_m2ts_with_reread(
+        "00001",
+        &mut |chunk, _, _| {
+            if !rejected_once {
+                rejected_once = true;
+                return Err(PipelineError::Io {
+                    path: "00001".to_owned(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, "bad unit"),
+                });
+            }
+            collected.extend_from_slice(chunk);
+            Ok(())
+        },
+        &mut |_err, attempt, start, total| {
+            seen_reread_args.push((attempt, start, total));
+            Ok(ChunkRereadAction::Retry {
+                seek_away: Some((32 * SECTOR_SIZE as u64, 8 * SECTOR_SIZE)),
+            })
+        },
+    )
+    .expect("seek-away reread succeeds");
+    assert_eq!(collected, clip);
+    assert_eq!(seen_reread_args, vec![(0, 0, clip.len() as u64)]);
+    let reqs = &src
+        .volume_mut()
+        .reader_mut()
+        .inner_mut()
+        .transport_mut()
+        .requests;
+    // Skip single-sector UDF metadata reads (path resolution / ICB load) to inspect
+    // the exact clip read -> seek-away read -> rejected-chunk reread sequence.
+    let first_clip_idx = reqs
+        .iter()
+        .position(|&(_, count)| count == 16)
+        .expect("initial 16-sector clip read recorded");
+    let clip_lba = reqs[first_clip_idx].0;
+    assert_eq!(reqs[first_clip_idx + 1], (clip_lba + 32, 8));
+    // 16 sectors (32,768 B) emits 5 aligned AACS units = 30,720 B = 15 sectors.
+    assert_eq!(reqs[first_clip_idx + 2], (clip_lba, 15));
+
+    // Case 2: on_reread returning Err(PipelineError::Cancelled) stops immediately.
+    let mut calls = 0;
+    let err = src
+        .stream_m2ts_with_reread(
+            "00001",
+            &mut |_, _, _| {
+                calls += 1;
+                Err(PipelineError::Io {
+                    path: "00001".to_owned(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, "bad unit"),
+                })
+            },
+            &mut |_, _, _, _| Err(PipelineError::Cancelled),
+        )
+        .expect_err("cancel from on_reread must propagate");
+    assert!(matches!(err, PipelineError::Cancelled));
+    assert_eq!(calls, 1);
+
+    // Case 3: ChunkRereadAction::Stop returns the consumer's error with zero retries.
+    let mut stop_calls = 0;
+    let err = src
+        .stream_m2ts_with_reread(
+            "00001",
+            &mut |_, _, _| {
+                stop_calls += 1;
+                Err(PipelineError::Io {
+                    path: "00001".to_owned(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, "stop now"),
+                })
+            },
+            &mut |_, _, _, _| Ok(ChunkRereadAction::Stop),
+        )
+        .expect_err("Stop must propagate consumer error");
+    assert!(matches!(err, PipelineError::Io { .. }));
+    assert_eq!(stop_calls, 1);
 }

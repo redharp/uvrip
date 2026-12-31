@@ -91,6 +91,39 @@ impl OpticalHandle {
     pub(super) fn submit(&mut self, packet: &mut [u8]) -> io::Result<usize> {
         device_io(&self.handle, IOCTL_SCSI_PASS_THROUGH, packet, true)
     }
+
+    pub(super) fn adapter_limits(&self) -> Option<uvrip_transport::limits::AdapterLimits> {
+        // STORAGE_PROPERTY_QUERY { PropertyId: 1 (StorageAdapterProperty),
+        // QueryType: 0 (PropertyStandardQuery), AdditionalParameters: [0; 4] }
+        let query = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut output = [0u8; 64];
+        let mut returned = 0u32;
+        // SAFETY: `self.handle` is live and both stack buffers match their byte lengths.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle.as_raw_handle(),
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                query.as_ptr().cast::<c_void>(),
+                12,
+                output.as_mut_ptr().cast::<c_void>(),
+                output.len() as u32,
+                &raw mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let len = (returned as usize).min(output.len());
+        let (max_transfer_bytes, max_physical_pages) =
+            crate::parse_storage_adapter_descriptor(&output[..len])?;
+        uvrip_transport::limits::AdapterLimits::for_windows(
+            max_transfer_bytes,
+            max_physical_pages,
+            uvrip_transport::limits::DEFAULT_TRANSFER_CAP_BYTES,
+        )
+        .ok()
+    }
 }
 
 /// Ejects the disc while holding the session reservation, so it fails with
@@ -106,9 +139,10 @@ pub(super) fn eject(letter: u8) -> io::Result<()> {
 fn reserve_if_required(mode: AccessMode, name: &str) -> io::Result<Option<OwnedHandle>> {
     match mode {
         AccessMode::ReadOnly => Ok(None),
-        AccessMode::Fingerprint | AccessMode::Discovery | AccessMode::ReadWrite => {
-            reserve_write_session(name).map(Some)
-        }
+        AccessMode::Fingerprint
+        | AccessMode::Discovery
+        | AccessMode::OpticalRead
+        | AccessMode::ReadWrite => reserve_write_session(name).map(Some),
     }
 }
 
@@ -507,6 +541,12 @@ mod tests {
                 .kind(),
             io::ErrorKind::WouldBlock
         );
+        assert_eq!(
+            reserve_if_required(AccessMode::OpticalRead, &name)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(reserve_if_required(AccessMode::ReadOnly, &name)
             .unwrap()
             .is_none());
@@ -519,6 +559,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             reserve_if_required(AccessMode::Discovery, &name)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            reserve_if_required(AccessMode::OpticalRead, &name)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock

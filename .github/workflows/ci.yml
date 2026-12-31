@@ -31,6 +31,12 @@ jobs:
           - platform: Linux
             runner: ubuntu-latest
             binary: uvrip
+          - platform: macOS Apple Silicon
+            runner: macos-15
+            binary: uvrip
+          - platform: macOS Intel
+            runner: macos-15-intel
+            binary: uvrip
           - platform: Windows
             runner: windows-latest
             binary: uvrip.exe
@@ -128,3 +134,83 @@ jobs:
       - name: Check the minimum Rust version
         working-directory: engine
         run: rustup run "$RUST_MSRV" cargo check --workspace --locked --all-targets
+
+  staging-macos:
+    name: Staging (macOS)
+    if: github.server_url != 'https://github.com' && vars.UVRIP_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ${{ vars.UVRIP_MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 35
+    steps:
+      # The native Mac runner has Apple command-line tools but may lack Node.
+      - name: Fetch the exact revision into a private job directory
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          source_dir=$(mktemp -d "$RUNNER_TEMP/uvrip.XXXXXXXX")
+          echo "UVRIP_SOURCE=$source_dir" >> "$GITHUB_ENV"
+          git init -q "$source_dir"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+          export GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1=
+          git -C "$source_dir" fetch -q --depth 1 "$SERVER/$REPOSITORY.git" "$REVISION"
+          git -C "$source_dir" checkout -q --detach FETCH_HEAD
+      - name: Test natively and build for both Mac architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$UVRIP_SOURCE"
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup" CARGO_HOME="$RUNNER_TEMP/cargo"
+          if ! command -v rustup >/dev/null; then
+            case "$(uname -m)" in
+              arm64) host=aarch64-apple-darwin ;;
+              x86_64) host=x86_64-apple-darwin ;;
+              *) exit 1 ;;
+            esac
+            url="https://static.rust-lang.org/rustup/dist/$host/rustup-init"
+            curl -fsSL "$url" -o rustup-init
+            curl -fsSL "$url.sha256" | shasum -a 256 -c -
+            chmod +x rustup-init
+            ./rustup-init -y --no-modify-path --default-toolchain none
+          fi
+          export PATH="$CARGO_HOME/bin:$PATH"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target aarch64-apple-darwin,x86_64-apple-darwin --no-self-update
+          export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          # Do not invoke rust-objcopy without its LLVM libraries in the isolated SDK.
+          export CARGO_PROFILE_DEV_STRIP=none CARGO_PROFILE_TEST_STRIP=none CARGO_PROFILE_RELEASE_STRIP=none
+          make test build macos lint
+          cd engine
+          mkdir target/unpacked
+          tar -xzf target/uvrip-macos-universal.tar.gz -C target/unpacked
+          target/unpacked/uvrip drives --json
+          target/unpacked/uvrip scan --device mock:// --mock-titles 2 --json | python3 -c 'import json, sys; frames = [json.loads(line) for line in sys.stdin]; assert [t["index"] for t in frames[-1]["titles"]] == [0, 1]'
+      - name: Prepare the artifact uploader on native runners without Node
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v node >/dev/null; then exit 0; fi
+          cd "$RUNNER_TEMP"
+          case "$(uname -m)" in
+            arm64) arch=arm64; digest=e7131995759b61a0170b646010d2ad35a5d37b4cb0d471f3e8317eac6f742f3d ;;
+            x86_64) arch=x64; digest=c53383238206b9ae4db23c5d8a63645e2e753bec8ab51a49cc81939aa64e9422 ;;
+          esac
+          name="node-v22.23.5-darwin-$arch"
+          curl -fsSL "https://nodejs.org/dist/v22.23.5/$name.tar.gz" -o node.tar.gz
+          echo "$digest  node.tar.gz" | shasum -a 256 -c -
+          tar -xzf node.tar.gz "$name/bin/node"
+          echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+      - name: Retain the tested universal Mac archive
+        uses: ChristopherHX/gitea-upload-artifact@62ac910c5d3dfa85c7cb2df15afe2e342b2407c2
+        with:
+          name: uvrip-macos-universal
+          path: ${{ env.UVRIP_SOURCE }}/engine/target/uvrip-macos-universal.tar.gz
+          if-no-files-found: error
+          retention-days: 7

@@ -6,6 +6,7 @@
 //! on the error frame as `detail` and on stderr, which hosts already capture.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -57,16 +58,27 @@ impl Options {
     /// suits a host that starts the engine many times. `off` disables either one.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        Self::from_lookup_os(|name| std::env::var_os(name))
     }
 
+    #[cfg(test)]
     fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let value = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
+        Self::from_lookup_os(|name| lookup(name).map(OsString::from))
+    }
+
+    fn from_lookup_os(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let value_os = |name: &str| {
+            lookup(name).filter(|value| {
+                !value.is_empty() && value.to_str().is_none_or(|s| !s.trim().is_empty())
+            })
+        };
+        let value = |name: &str| value_os(name).and_then(|raw| raw.into_string().ok());
         let mut options = Self::default();
-        if let Some(file) = value("UVRIP_LOG_FILE") {
-            options.log_file = (!is_off(&file)).then(|| PathBuf::from(file));
-        } else if let Some(dir) = value("UVRIP_LOG_DIR") {
-            options.log_file = (!is_off(&dir)).then(|| log_file_in(Path::new(&dir)));
+        if let Some(file) = value_os("UVRIP_LOG_FILE") {
+            options.log_file = (!file.to_str().is_some_and(is_off)).then(|| PathBuf::from(file));
+        } else if let Some(dir) = value_os("UVRIP_LOG_DIR") {
+            options.log_file =
+                (!dir.to_str().is_some_and(is_off)).then(|| log_file_in(Path::new(&dir)));
         }
         if let Some(level) = value("UVRIP_LOG_LEVEL").and_then(|level| Level::parse(&level)) {
             options.level = level;
@@ -192,6 +204,8 @@ struct State {
     file_failed: bool,
     recent: VecDeque<Record>,
     pending_frames: Vec<Json>,
+    position: Option<(u64, u32, u64, Option<u64>)>,
+    position_pending: bool,
     warnings: u64,
     errors: u64,
     progress: Option<ProgressFrame>,
@@ -290,7 +304,24 @@ impl Recorder {
     /// [`Options::log_frames`] is set.
     #[must_use]
     pub fn take_frames(&self) -> Vec<Json> {
-        std::mem::take(&mut self.state.lock().unwrap().pending_frames)
+        let mut state = self.state.lock().unwrap();
+        let mut frames = std::mem::take(&mut state.pending_frames);
+        if let Some((lba, count, total, retry_lba)) =
+            state.position.filter(|_| state.position_pending)
+        {
+            state.position_pending = false;
+            frames.push(json!({
+                "v": PROTOCOL_VERSION, "type": "log", "level": "debug",
+                "event": "disc_position", "message": "",
+                "t_ms": self.started.elapsed().as_millis() as u64,
+                "fields": {"lba": lba, "sector_count": count, "disc_sectors": total, "retry_lba": retry_lba},
+            }));
+        }
+        frames
+    }
+
+    pub(crate) fn streams_frames(&self) -> bool {
+        self.options.log_frames
     }
 
     /// Builds the `detail` object for an error frame, or `None` when nothing
@@ -408,6 +439,22 @@ impl Recorder {
 }
 
 impl Sink for Recorder {
+    fn optical_read(&self, lba: u64, count: u32, disc_sectors: u64, retry_lba: Option<u64>) {
+        if self.options.log_frames && self.options.level == Level::Debug {
+            let mut state = self.state.lock().unwrap();
+            state.position = Some((lba, count, disc_sectors, retry_lba));
+            state.position_pending = true;
+        }
+    }
+
+    fn optical_retry_ended(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some((_, _, _, retry)) = &mut state.position {
+            *retry = None;
+            state.position_pending = true;
+        }
+    }
+
     fn min_level(&self) -> Level {
         // The report only needs Info and above; Debug is for the file and stderr.
         if self.options.log_file.is_some() || self.options.verbose || self.options.log_frames {
@@ -679,6 +726,23 @@ mod tests {
         assert_eq!(in_dir.level, Level::Info);
         assert_eq!(env(&[("UVRIP_LOG_DIR", "off")]).log_file, None);
         assert!(env(&[("UVRIP_VERBOSE", "1")]).verbose);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_lookup_os_preserves_non_utf8_log_file_and_log_dir_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw_file = OsString::from_vec(b"/tmp/uvrip-\xff-log.jsonl".to_vec());
+        let opts_file =
+            Options::from_lookup_os(|name| (name == "UVRIP_LOG_FILE").then(|| raw_file.clone()));
+        assert_eq!(opts_file.log_file, Some(PathBuf::from(&raw_file)));
+
+        let raw_dir = OsString::from_vec(b"/tmp/uvrip-dir-\xfe".to_vec());
+        let opts_dir =
+            Options::from_lookup_os(|name| (name == "UVRIP_LOG_DIR").then(|| raw_dir.clone()));
+        let generated = opts_dir.log_file.expect("non-UTF-8 log dir should resolve");
+        assert_eq!(generated.parent(), Some(Path::new(&raw_dir)));
     }
 
     #[test]

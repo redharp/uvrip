@@ -31,6 +31,9 @@ fn start_stdin_eof_watcher(cancel: &CancelToken) {
 }
 
 fn main() {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    process::exit(uvrip_cli::run_process(&raw_args, start_stdin_eof_watcher));
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    process::exit(uvrip_cli::run_process_os(
+        &raw_args,
+        start_stdin_eof_watcher,
+    ));
 }

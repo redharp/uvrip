@@ -14,6 +14,7 @@ use thiserror::Error;
 use uvrip_domain::{
     drive_id, CompatibilityInfo, DriveInfo, TitleInfo, TrackDescriptor, TrackSelectionPolicy,
 };
+use uvrip_transport::ReadProfile;
 
 /// NDJSON wire protocol version emitted in framed responses.
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -233,6 +234,8 @@ pub struct RipResultFrame {
     #[serde(rename = "type")]
     pub kind: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_profile: Option<ReadProfile>,
 }
 
 impl RipResultFrame {
@@ -242,7 +245,15 @@ impl RipResultFrame {
             v: PROTOCOL_VERSION,
             kind: "result".to_string(),
             path: path.into(),
+            read_profile: None,
         }
+    }
+
+    /// Attaches an optional SCSI read profile to this result frame.
+    #[must_use]
+    pub const fn with_read_profile(mut self, profile: Option<ReadProfile>) -> Self {
+        self.read_profile = profile;
+        self
     }
 }
 
@@ -394,6 +405,8 @@ pub struct RipRequest {
     pub audio_pids: Option<BTreeSet<u16>>,
     /// Exact subtitle streams to keep; replaces the policy's subtitle choice.
     pub subtitle_pids: Option<BTreeSet<u16>>,
+    /// Optional explicit SCSI optical read profile (`None` preserves default behavior).
+    pub read_profile: Option<ReadProfile>,
 }
 
 /// Backend interface implemented by mock fixtures now and native BDMV/transport engines later.

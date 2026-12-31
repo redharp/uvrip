@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use uvrip_playlist::{parse_index_bdmv, parse_movie_object_bdmv, IndexObjectRef};
-use uvrip_udf::{FileSectorReader, UdfBdmvSource};
+use uvrip_udf::{SectorReader, UdfBdmvSource};
 
 const MAX_BDMT_XML_BYTES: u64 = 262_144;
 
@@ -68,7 +68,11 @@ fn is_bdmt_xml_filename(name: &str) -> Option<(bool, String)> {
 }
 
 pub(crate) fn read_bdmt_from_dir(bdmv_root: &Path) -> BdmtMetadata {
-    let dl_dir = bdmv_root.join("META").join("DL");
+    let Some(dl_dir) = super::resolve_child_entry(bdmv_root, "META", true)
+        .and_then(|meta| super::resolve_child_entry(&meta, "DL", true))
+    else {
+        return BdmtMetadata::default();
+    };
     let Ok(entries) = fs::read_dir(&dl_dir) else {
         return BdmtMetadata::default();
     };
@@ -107,7 +111,7 @@ pub(crate) fn read_bdmt_from_dir(bdmv_root: &Path) -> BdmtMetadata {
     BdmtMetadata::default()
 }
 
-pub(crate) fn read_bdmt_from_udf(source: &mut UdfBdmvSource<FileSectorReader>) -> BdmtMetadata {
+pub(crate) fn read_bdmt_from_udf<R: SectorReader>(source: &mut UdfBdmvSource<R>) -> BdmtMetadata {
     let vol = source.volume_mut();
     let (prefix, entries) = match vol.list_dir("BDMV/META/DL") {
         Ok(entries) => ("BDMV/META/DL", entries),

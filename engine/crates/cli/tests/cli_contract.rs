@@ -79,7 +79,15 @@ fn drives_subcommand_outputs_valid_uvrip_json_object() {
         serde_json::from_str(real_stdout.trim()).expect("parse real DrivesResponse");
     for drv in &real_response.drives {
         assert_ne!(drv.name, "BD-RE MOCK OPTICAL DRIVE");
-        assert_eq!(drv.id, drive_id(drv.disc_index, &drv.name, &drv.device));
+        if cfg!(target_os = "macos") {
+            assert!(
+                !drv.id.is_empty() && drv.id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected non-empty hex service-stable drive id on macOS, got {:?}",
+                drv.id
+            );
+        } else {
+            assert_eq!(drv.id, drive_id(drv.disc_index, &drv.name, &drv.device));
+        }
     }
 }
 
@@ -431,6 +439,92 @@ fn invalid_arguments_exit_with_code_2() {
 }
 
 struct FailingBackend(EngineError);
+
+#[test]
+fn stalled_rip_reports_latest_retry_before_next_progress_and_accepts_cancellation() {
+    use std::time::{Duration, Instant};
+    struct Stalled;
+    impl EngineBackend for Stalled {
+        fn drives(&self) -> Result<Vec<DriveInfo>, EngineError> {
+            unreachable!()
+        }
+        fn scan(
+            &self,
+            _: &str,
+            _: &ScanOptions,
+            _: &CancelToken,
+            _: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
+        ) -> Result<Vec<TitleInfo>, EngineError> {
+            unreachable!()
+        }
+        fn compatibility(&self, _: &str) -> Result<CompatibilityInfo, EngineError> {
+            unreachable!()
+        }
+        fn rip(
+            &self,
+            _: &RipRequest,
+            cancel: &CancelToken,
+            _: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
+        ) -> Result<PathBuf, EngineError> {
+            let sink = uvrip_diag::current().expect("worker inherits the job recorder");
+            sink.optical_read(100, 32, 1000, None);
+            sink.optical_read(512, 32, 1000, Some(128));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !cancel.is_cancelled() {
+                assert!(Instant::now() < deadline, "no live position during a stall");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(EngineError::Cancelled)
+        }
+    }
+    struct Host(Vec<u8>, CancelToken);
+    impl std::io::Write for Host {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if String::from_utf8_lossy(&self.0).contains("disc_position") {
+                self.1.cancel();
+            }
+            Ok(())
+        }
+    }
+    let cancel = CancelToken::new();
+    let mut host = Host(Vec::new(), cancel.clone());
+    let args = [
+        "rip",
+        "--json",
+        "--device",
+        "/dev/sr0",
+        "--title",
+        "0",
+        "--output",
+        ".",
+        "--log-frames",
+        "--log-level",
+        "debug",
+    ]
+    .map(String::from);
+    assert_eq!(
+        run_cli(&args, &Stalled, &mut host, &mut Vec::new(), &cancel),
+        130
+    );
+    let frames: Vec<serde_json::Value> = String::from_utf8(host.0)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let positions: Vec<_> = frames
+        .iter()
+        .filter(|f| f["event"] == "disc_position")
+        .collect();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0]["fields"]["lba"], 512);
+    assert_eq!(positions[0]["fields"]["retry_lba"], 128);
+    assert!(frames.iter().all(|f| f["type"] != "progress"));
+    assert_eq!(frames.last().unwrap()["code"], "cancelled");
+}
 
 impl EngineBackend for FailingBackend {
     fn drives(&self) -> Result<Vec<DriveInfo>, EngineError> {
@@ -1271,6 +1365,7 @@ fn scanned_playlist_reopens_the_selected_file_when_title_numbers_shift() {
             .args(["--title", "1", "--output"])
             .arg(out.path())
             .args(["--expected-selection", selection, "--playlist", playlist])
+            .args(["--read-profile", "compact"])
             .output()
             .unwrap()
     };
@@ -1294,6 +1389,12 @@ fn scanned_playlist_reopens_the_selected_file_when_title_numbers_shift() {
         saved.status.success(),
         "{}",
         String::from_utf8_lossy(&saved.stderr)
+    );
+    let stdout = String::from_utf8(saved.stdout).unwrap();
+    let result: RipResultFrame = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        result.read_profile,
+        Some(uvrip_transport::ReadProfile::COMPACT)
     );
     assert_bdmv_verify_mkv_ok(&out.path().join("title_01.mkv"));
 }
@@ -2159,7 +2260,12 @@ fn cli_rip_auto_discovers_uvrip_keydb_and_falls_back_from_archive_to_standard_ke
 
     // 2. Valid HK archive lacking this disc's key seamlessly falls back to standard OS aacs/KEYDB.cfg.
     fs::write(&hk_archive, build_synthetic_hk_tar(&[[0xAA; 16]])).expect("write unmatched HK tar");
-    fs::write(&standard_keydb, &matching_keydb_body).expect("write standard KEYDB.cfg");
+    let mac_text = format!(
+        ";{}\r{}",
+        "x".repeat(70_000),
+        matching_keydb_body.trim_end()
+    );
+    fs::write(&standard_keydb, mac_text).expect("write standard KEYDB.cfg");
     let out2 = TempDirGuard::new("auto-keydb-out-fallback");
     let (code2, stdout2, stderr2) =
         run_isolated_key_rip(disc.path(), out2.path(), fake_env.path(), None, &[]);
@@ -2356,4 +2462,836 @@ fn cli_scan_rip_verify_end_to_end_on_encrypted_udf_iso_with_auto_keydb_and_bd_pl
     let err_frame: ErrorFrame =
         serde_json::from_str(bd_stdout.lines().last().unwrap()).expect("bd+ error frame");
     assert_eq!(err_frame.code, "unsupported_protection");
+}
+
+#[test]
+fn rip_read_profile_arg_parsing_rejects_conflicts_and_invalid_values() {
+    // Regression: verifies pure CLI parsing of --read-profile/--read-command/--read-chunk-sectors
+    // and conflict/range rejection with exit code 2.
+    use uvrip_cli::args::{parse_args, Command as CliCommand};
+    use uvrip_transport::{ReadCommand, ReadProfile};
+
+    let parse = |extra: &[&str]| {
+        let mut args = vec![
+            "rip".to_string(),
+            "--json".to_string(),
+            "--device".to_string(),
+            "/dev/sr0".to_string(),
+            "--title".to_string(),
+            "0".to_string(),
+            "--output".to_string(),
+            "/tmp/out".to_string(),
+        ];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        parse_args(&args)
+    };
+    let expect_profile = |extra: &[&str], expected: Option<ReadProfile>| match parse(extra) {
+        Ok(CliCommand::Rip { read_profile, .. }) => assert_eq!(read_profile, expected),
+        other => panic!("expected Command::Rip for {extra:?}, got {other:?}"),
+    };
+    let expect_invalid = |extra: &[&str]| match parse(extra) {
+        Err(err @ EngineError::InvalidArguments(_)) => assert_eq!(err.exit_code(), 2),
+        other => panic!("expected InvalidArguments(exit 2) for {extra:?}, got {other:?}"),
+    };
+
+    let temp = TempDirGuard::new("rip-profile-args");
+    let custom_json = temp.path().join("custom.json");
+    fs::write(&custom_json, r#"{"command":"read10","chunk_sectors":37}"#).unwrap();
+    let custom_37 = ReadProfile::new(ReadCommand::Read10, 37).unwrap();
+
+    expect_profile(&[], None);
+    expect_profile(&["--read-profile", "standard"], Some(ReadProfile::STANDARD));
+    expect_profile(&["--read-profile=STANDARD"], Some(ReadProfile::STANDARD));
+    expect_profile(&["--read-profile", "compact"], Some(ReadProfile::COMPACT));
+    expect_profile(
+        &["--read-profile", custom_json.to_str().unwrap()],
+        Some(custom_37),
+    );
+    expect_profile(
+        &["--read-command", "read10"],
+        Some(ReadProfile::new(ReadCommand::Read10, 32).unwrap()),
+    );
+    expect_profile(
+        &["--read-chunk-sectors", "64"],
+        Some(ReadProfile::new(ReadCommand::Read12, 64).unwrap()),
+    );
+    expect_profile(
+        &["--read-command=read10", "--read-chunk-sectors=37"],
+        Some(custom_37),
+    );
+    expect_profile(
+        &["--read-command", "READ12", "--read-chunk-sectors", "256"],
+        Some(ReadProfile::new(ReadCommand::Read12, 256).unwrap()),
+    );
+
+    let bad_json = temp.path().join("bad.json");
+    fs::write(
+        &bad_json,
+        r#"{"command":"read10","chunk_sectors":16,"x":1}"#,
+    )
+    .unwrap();
+    let missing_json = temp.path().join("missing.json");
+    for invalid in [
+        vec!["--read-profile", "standard", "--read-command", "read10"],
+        vec!["--read-profile", "compact", "--read-chunk-sectors", "16"],
+        vec!["--read-command", "read10", "--read-profile", "compact"],
+        vec!["--read-profile", ""],
+        vec!["--read-profile", missing_json.to_str().unwrap()],
+        vec!["--read-profile", bad_json.to_str().unwrap()],
+        vec!["--read-command", "read16"],
+        vec!["--read-chunk-sectors", "0"],
+        vec!["--read-chunk-sectors", "257"],
+        vec!["--read-chunk-sectors", "abc"],
+        vec!["--read-profile", "standard", "--read-profile", "compact"],
+        vec!["--read-command", "read10", "--read-command", "read12"],
+        vec!["--read-chunk-sectors", "16", "--read-chunk-sectors", "32"],
+    ] {
+        expect_invalid(&invalid);
+    }
+}
+
+#[test]
+fn rip_read_profile_env_fallback_validation_and_flag_precedence() {
+    // Regression: verifies default omission of read_profile in RipResultFrame, UVRIP_READ_PROFILE
+    // preset/file fallback, exit code 2 on invalid env value, and CLI flag precedence over env.
+    use uvrip_transport::{ReadCommand, ReadProfile};
+
+    let temp = TempDirGuard::new("rip-profile-env");
+    let custom_json = temp.path().join("custom.json");
+    fs::write(&custom_json, r#"{"command":"read10","chunk_sectors":37}"#).unwrap();
+    let custom_37 = ReadProfile::new(ReadCommand::Read10, 37).unwrap();
+
+    let run_mock_rip = |env_val: Option<&str>, extra: &[&str], out_sub: &str| {
+        let out_dir = temp.path().join(out_sub);
+        let mut cmd = Command::new(BIN);
+        cmd.env("UVRIP_ENGINE_MOCK", "1");
+        if let Some(val) = env_val {
+            cmd.env("UVRIP_READ_PROFILE", val);
+        } else {
+            cmd.env_remove("UVRIP_READ_PROFILE");
+        }
+        cmd.args([
+            "rip",
+            "--json",
+            "--device",
+            "/dev/sr0",
+            "--title",
+            "0",
+            "--output",
+            out_dir.to_str().unwrap(),
+        ]);
+        cmd.args(extra);
+        cmd.output().expect("spawn mock rip")
+    };
+
+    let default_out = run_mock_rip(None, &[], "out-default");
+    assert_eq!(default_out.status.code(), Some(0));
+    let default_stdout = String::from_utf8(default_out.stdout).unwrap();
+    let default_val: serde_json::Value =
+        serde_json::from_str(default_stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(default_val["type"], "result");
+    assert!(
+        default_val.get("read_profile").is_none(),
+        "default RipResultFrame must omit read_profile for backwards compatibility: {default_val}"
+    );
+
+    for (env_spec, expected, sub) in [
+        ("compact", ReadProfile::COMPACT, "out-env-compact"),
+        (custom_json.to_str().unwrap(), custom_37, "out-env-json"),
+    ] {
+        let out = run_mock_rip(Some(env_spec), &[], sub);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let frame: RipResultFrame = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(frame.read_profile, Some(expected));
+    }
+
+    let bad_env_out = run_mock_rip(Some("nonexistent-read-profile"), &[], "out-env-bad");
+    assert_eq!(bad_env_out.status.code(), Some(2));
+    let bad_env_stdout = String::from_utf8(bad_env_out.stdout).unwrap();
+    let err_frame: ErrorFrame =
+        serde_json::from_str(bad_env_stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(err_frame.code, "invalid_arguments");
+
+    let override_out = run_mock_rip(
+        Some("nonexistent-read-profile"),
+        &["--read-profile", "standard"],
+        "out-override",
+    );
+    assert_eq!(override_out.status.code(), Some(0));
+    let override_stdout = String::from_utf8(override_out.stdout).unwrap();
+    let override_frame: RipResultFrame =
+        serde_json::from_str(override_stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(override_frame.read_profile, Some(ReadProfile::STANDARD));
+}
+
+fn pad_m2ts_with_null_packets_to_sectors(path: &Path, min_sectors: usize) {
+    use uvrip_disc_keys::AACS_UNIT_BYTES;
+    let mut bytes = fs::read(path).expect("read synthetic m2ts");
+    let min_bytes = (min_sectors * 2048).next_multiple_of(AACS_UNIT_BYTES);
+    let target_len = bytes.len().max(min_bytes).next_multiple_of(AACS_UNIT_BYTES);
+    let mut null_pkt = [0xFFu8; 192];
+    null_pkt[0..8].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x47, 0x1F, 0xFF, 0x10]);
+    while bytes.len() < target_len {
+        bytes.extend_from_slice(&null_pkt);
+    }
+    fs::write(path, bytes).expect("write padded m2ts");
+}
+
+fn build_udf_iso_bytes_from_bdmv_dir(
+    root: &Path,
+    volume_label: &str,
+    include_aacs: bool,
+) -> Vec<u8> {
+    let mut builder = uvrip_testgen::udf250::Udf250Builder::new(volume_label);
+    let mut files = vec![
+        "BDMV/PLAYLIST/00100.mpls",
+        "BDMV/CLIPINF/00001.clpi",
+        "BDMV/CLIPINF/00002.clpi",
+        "BDMV/STREAM/00001.m2ts",
+        "BDMV/STREAM/00002.m2ts",
+        "BDMV/STREAM/00011.m2ts",
+        "BDMV/STREAM/00012.m2ts",
+    ];
+    if include_aacs {
+        files.push("AACS/UNIT_KEY_RO.INF");
+        files.push("AACS/MKB_RO.INF");
+    }
+    for rel in files {
+        let bytes = fs::read(root.join(rel)).expect("read staged BDMV file");
+        builder.add_file(rel, bytes);
+    }
+    let volume = builder.build();
+    let total_sectors = volume.total_sectors as usize;
+    let mut iso_bytes = vec![0u8; total_sectors * uvrip_testgen::udf250::SECTOR_SIZE];
+    for (&lba, sector) in &volume.sectors {
+        let start = (lba as usize) * uvrip_testgen::udf250::SECTOR_SIZE;
+        iso_bytes[start..start + uvrip_testgen::udf250::SECTOR_SIZE].copy_from_slice(sector);
+    }
+    iso_bytes
+}
+
+fn assert_real_rip_with_profile(
+    device: &Path,
+    out_dir: &Path,
+    extra: &[&str],
+    expected: uvrip_transport::ReadProfile,
+) {
+    let output = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .env_remove("UVRIP_READ_PROFILE")
+        .args([
+            "rip",
+            "--json",
+            "--device",
+            device.to_str().unwrap(),
+            "--title",
+            "0",
+            "--output",
+            out_dir.to_str().unwrap(),
+        ])
+        .args(extra)
+        .output()
+        .expect("spawn real rip with read profile");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "out_dir={} stderr={}",
+        out_dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let result_line = stdout
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .expect("expected RipResultFrame");
+    let frame: RipResultFrame = serde_json::from_str(result_line).expect("parse RipResultFrame");
+    assert_eq!(frame.read_profile, Some(expected));
+    assert_bdmv_verify_mkv_ok(&PathBuf::from(frame.path));
+}
+
+#[test]
+fn cli_rip_with_read_profiles_end_to_end_on_udf_iso_and_bdmv_directory() {
+    // Regression: verifies real `uvrip rip --json` end-to-end on UDF .iso, plaintext BDMV folder,
+    // and AACS-encrypted BDMV folder with --read-profile compact and custom JSON files (16 and 37
+    // sectors, including non-3-multiple chunk sizes), asserting verified MKV output and
+    // RipResultFrame.read_profile reporting.
+    use uvrip_transport::{ReadCommand, ReadProfile};
+
+    let staging = TempDirGuard::new("profile-e2e-stage");
+    let work = TempDirGuard::new("profile-e2e-work");
+    write_synthetic_multi_clip_bdmv_dir(staging.path());
+    pad_m2ts_with_null_packets_to_sectors(&staging.path().join("BDMV/STREAM/00001.m2ts"), 120);
+
+    let iso_bytes = build_udf_iso_bytes_from_bdmv_dir(staging.path(), "PROFILE_ISO", false);
+    let iso_path = work.path().join("disc.iso");
+    fs::write(&iso_path, &iso_bytes).unwrap();
+
+    let json_16 = work.path().join("custom16.json");
+    let json_37 = work.path().join("custom37.json");
+    fs::write(&json_16, r#"{"command":"read10","chunk_sectors":16}"#).unwrap();
+    fs::write(&json_37, r#"{"command":"read10","chunk_sectors":37}"#).unwrap();
+    let profile_16 = ReadProfile::new(ReadCommand::Read10, 16).unwrap();
+    let profile_37 = ReadProfile::new(ReadCommand::Read10, 37).unwrap();
+
+    assert_real_rip_with_profile(
+        &iso_path,
+        &work.path().join("iso-compact"),
+        &["--read-profile", "compact"],
+        ReadProfile::COMPACT,
+    );
+    assert_real_rip_with_profile(
+        &iso_path,
+        &work.path().join("iso-json16"),
+        &["--read-profile", json_16.to_str().unwrap()],
+        profile_16,
+    );
+    assert_real_rip_with_profile(
+        &iso_path,
+        &work.path().join("iso-json37"),
+        &["--read-profile", json_37.to_str().unwrap()],
+        profile_37,
+    );
+
+    assert_real_rip_with_profile(
+        staging.path(),
+        &work.path().join("dir-compact"),
+        &["--read-profile", "compact"],
+        ReadProfile::COMPACT,
+    );
+    assert_real_rip_with_profile(
+        staging.path(),
+        &work.path().join("dir-json37"),
+        &["--read-profile", json_37.to_str().unwrap()],
+        profile_37,
+    );
+    assert_real_rip_with_profile(
+        staging.path(),
+        &work.path().join("dir-inline16"),
+        &["--read-command", "read10", "--read-chunk-sectors", "16"],
+        profile_16,
+    );
+
+    // Encrypted BDMV directory with non-3-multiple custom JSON (37 sectors) + explicit --keydb
+    let enc_dir = work.path().join("enc-disc");
+    let unit_key = [0x42u8; 16];
+    let keydb_line = setup_encrypted_bdmv_fixture(&enc_dir, &unit_key);
+    // Replace 00001.m2ts with a 120-sector padded and encrypted clip so 37-sector reblocking
+    // spans multiple AACS-encrypted chunks.
+    fs::copy(
+        staging.path().join("BDMV/STREAM/00001.m2ts"),
+        enc_dir.join("BDMV/STREAM/00001.m2ts"),
+    )
+    .unwrap();
+    encrypt_m2ts_clip_for_test(&enc_dir.join("BDMV/STREAM/00001.m2ts"), &unit_key);
+    let keydb_path = work.path().join("KEYDB.cfg");
+    fs::write(&keydb_path, keydb_line).unwrap();
+    assert_real_rip_with_profile(
+        &enc_dir,
+        &work.path().join("enc-dir-json37"),
+        &[
+            "--read-profile",
+            json_37.to_str().unwrap(),
+            "--keydb",
+            keydb_path.to_str().unwrap(),
+        ],
+        profile_37,
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecordedScsiRead {
+    lba: usize,
+    opcode: u8,
+    sectors: u32,
+    transfer_len: usize,
+}
+
+struct MockOpticalImageScsi {
+    image: Vec<u8>,
+    reads: std::sync::Arc<std::sync::Mutex<Vec<RecordedScsiRead>>>,
+    speed_requests: std::sync::Arc<std::sync::Mutex<Vec<(usize, u16)>>>,
+    fail_first_block: bool,
+}
+
+impl MockOpticalImageScsi {
+    fn new(image: Vec<u8>, reads: std::sync::Arc<std::sync::Mutex<Vec<RecordedScsiRead>>>) -> Self {
+        assert_eq!(image.len() % uvrip_transport::OPTICAL_SECTOR_BYTES, 0);
+        Self {
+            image,
+            reads,
+            speed_requests: std::sync::Arc::default(),
+            fail_first_block: false,
+        }
+    }
+}
+
+impl uvrip_drive_init::scsi::ScsiTransport for MockOpticalImageScsi {
+    type Error = std::io::Error;
+
+    fn execute(
+        &mut self,
+        request: uvrip_drive_init::scsi::ScsiRequest<'_>,
+    ) -> std::io::Result<uvrip_drive_init::scsi::ScsiResponse> {
+        use std::io;
+        use uvrip_drive_init::scsi::{DataTransfer, ScsiResponse};
+        use uvrip_transport::OPTICAL_SECTOR_BYTES;
+
+        let opcode = *request
+            .cdb
+            .first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty CDB"))?;
+        let read_len = match request.transfer {
+            DataTransfer::Read(n) => n,
+            DataTransfer::Write(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unexpected SCSI write during optical read",
+                ));
+            }
+        };
+        let data = match opcode {
+            0x12 => {
+                let mut inq = vec![0u8; read_len.max(36)];
+                inq[0] = 0x05;
+                inq[8..16].copy_from_slice(b"PIONEER ");
+                inq[16..32].copy_from_slice(b"BD-RW   BDR-S13U");
+                inq[32..36].copy_from_slice(b"1.02");
+                inq.truncate(read_len);
+                inq
+            }
+            0x25 => {
+                let total_sectors = (self.image.len() / OPTICAL_SECTOR_BYTES) as u32;
+                let mut cap = Vec::with_capacity(8);
+                cap.extend_from_slice(&(total_sectors - 1).to_be_bytes());
+                cap.extend_from_slice(&(OPTICAL_SECTOR_BYTES as u32).to_be_bytes());
+                cap
+            }
+            0x28 | 0xa8 => {
+                let (expected_cdb_len, sectors) = if opcode == 0x28 {
+                    (
+                        10,
+                        u32::from(u16::from_be_bytes(request.cdb[7..9].try_into().unwrap())),
+                    )
+                } else {
+                    (
+                        12,
+                        u32::from_be_bytes(request.cdb[6..10].try_into().unwrap()),
+                    )
+                };
+                assert_eq!(request.cdb.len(), expected_cdb_len);
+                assert_eq!(read_len, sectors as usize * OPTICAL_SECTOR_BYTES);
+                let lba = u32::from_be_bytes(request.cdb[2..6].try_into().unwrap()) as usize;
+                self.reads.lock().unwrap().push(RecordedScsiRead {
+                    lba,
+                    opcode,
+                    sectors,
+                    transfer_len: read_len,
+                });
+                if self.fail_first_block && sectors == 32 {
+                    self.fail_first_block = false;
+                    return Ok(ScsiResponse {
+                        data: Vec::new(),
+                        sense: vec![0x70, 0, 3, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x11, 5, 0, 0, 0, 0],
+                        scsi_status: 2,
+                        host_status: 0,
+                        driver_status: 0,
+                        transferred: 0,
+                        residual: read_len,
+                    });
+                }
+                let start = lba * OPTICAL_SECTOR_BYTES;
+                self.image[start..start + read_len].to_vec()
+            }
+            0xbb if read_len == 0 => {
+                let speed = u16::from_be_bytes([request.cdb[2], request.cdb[3]]);
+                self.speed_requests
+                    .lock()
+                    .unwrap()
+                    .push((self.reads.lock().unwrap().len(), speed));
+                Vec::new()
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unexpected SCSI opcode {other:#04x}"),
+                ));
+            }
+        };
+        let transferred = data.len();
+        Ok(ScsiResponse {
+            data,
+            sense: Vec::new(),
+            scsi_status: 0,
+            host_status: 0,
+            driver_status: 0,
+            transferred,
+            residual: 0,
+        })
+    }
+}
+
+fn assert_read_position(
+    recorder: &uvrip_cli::diagnostics::Recorder,
+    last: &RecordedScsiRead,
+    capacity: usize,
+) {
+    let frames = recorder.take_frames();
+    let position = frames
+        .iter()
+        .find(|f| f["event"] == "disc_position")
+        .expect("physical read telemetry");
+    assert_eq!(position["fields"]["lba"], last.lba);
+    assert_eq!(position["fields"]["sector_count"], last.sectors);
+    assert_eq!(position["fields"]["disc_sectors"], capacity);
+    assert!(position["fields"]["retry_lba"].is_null());
+}
+
+fn assert_session_speed(
+    reads: &[RecordedScsiRead],
+    speeds: &[(usize, u16)],
+    exercise_recovery: bool,
+) {
+    assert_eq!(
+        speeds.first(),
+        Some(&(0, 0xffff)),
+        "clear a prior speed cap before reading metadata"
+    );
+    if exercise_recovery {
+        let failed = reads.iter().position(|r| r.sectors == 32).unwrap();
+        assert_eq!(
+            &speeds[1..],
+            &[(failed + 1, 8991), (reads.len(), 0xffff)],
+            "hold 2x across ranges and release it at session close"
+        );
+        let lba = reads[failed].lba;
+        let after = &reads[failed + 1..];
+        let retry = after
+            .iter()
+            .position(|r| r.sectors == 32 && r.lba == lba)
+            .expect("the standard profile should retry the failed transfer");
+        assert!(after[..retry].iter().any(|r| r.lba != lba && r.sectors > 1));
+        assert!(!after[..retry]
+            .iter()
+            .any(|r| r.sectors == 1 && (lba..lba + 32).contains(&r.lba)));
+    } else {
+        assert_eq!(speeds.len(), 1, "one speed request per clean session");
+    }
+}
+
+fn assert_optical_scsi_rip_case(
+    image: &[u8],
+    profile: uvrip_transport::ReadProfile,
+    keydb: Option<PathBuf>,
+    out_root: &Path,
+    out_sub: &str,
+) {
+    use std::sync::{Arc, Mutex};
+    use uvrip_cli::local_backend::{open_optical_udf_catalog_with_transport, rip_bdmv_source};
+    use uvrip_domain::TrackSelectionPolicy;
+    use uvrip_mkv_verify::verify_mkv_bytes;
+    use uvrip_transport::{DriveKey, DriveLeaseRegistry, RipCoordinator, OPTICAL_SECTOR_BYTES};
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut mock = MockOpticalImageScsi::new(image.to_vec(), Arc::clone(&recorded));
+    let speeds = Arc::clone(&mock.speed_requests);
+    let exercise_recovery = profile == uvrip_transport::ReadProfile::STANDARD;
+    let telemetry = uvrip_cli::diagnostics::Recorder::new(
+        uvrip_cli::diagnostics::Options {
+            log_frames: true,
+            ..Default::default()
+        },
+        "rip",
+    );
+    let _events = telemetry.install();
+    mock.fail_first_block = exercise_recovery;
+    let catalog = open_optical_udf_catalog_with_transport(mock, "/dev/sr0", profile)
+        .expect("open optical UDF catalog");
+
+    let coordinator = RipCoordinator::new(DriveLeaseRegistry::new());
+    let cancel = CancelToken::new();
+    let request = RipRequest {
+        device: "/dev/sr0".to_owned(),
+        title_index: 0,
+        output_dir: out_root.join(out_sub),
+        keydb,
+        playlist: None,
+        expected_selection: None,
+        track_policy: TrackSelectionPolicy::default(),
+        audio_pids: None,
+        subtitle_pids: None,
+        read_profile: Some(profile),
+    };
+    let mut progress = |_frame: ProgressFrame| Ok(());
+    let mkv_path = rip_bdmv_source(
+        &catalog,
+        DriveKey::GenericPath(format!("/dev/sr0:{out_sub}")),
+        &request,
+        &coordinator,
+        &cancel,
+        &mut progress,
+    )
+    .expect("rip via ScsiOpticalTransport");
+
+    let mkv_bytes = fs::read(&mkv_path).expect("read ripped MKV");
+    let report = verify_mkv_bytes(&mkv_bytes).expect("verify MKV bytes");
+    assert!(
+        report.passed,
+        "MKV verification failed for {out_sub}: {:?}",
+        report.issues
+    );
+    drop(catalog);
+    let reads = recorded.lock().unwrap();
+    assert_session_speed(&reads, &speeds.lock().unwrap(), exercise_recovery);
+    assert_ne!(reads.len(), 0, "expected SCSI reads for {out_sub}");
+    assert_read_position(
+        &telemetry,
+        reads.last().unwrap(),
+        image.len() / OPTICAL_SECTOR_BYTES,
+    );
+    assert!(
+        reads.iter().all(|r| r.opcode == profile.command.opcode()),
+        "unexpected opcode in {out_sub}: expected {:#04x}, reads={:?}",
+        profile.command.opcode(),
+        *reads
+    );
+    assert!(
+        reads.iter().all(|r| r.sectors >= 1
+            && r.sectors <= profile.chunk_sectors()
+            && r.transfer_len == r.sectors as usize * OPTICAL_SECTOR_BYTES),
+        "sector count exceeded {} in {out_sub}: {:?}",
+        profile.chunk_sectors(),
+        *reads
+    );
+    assert!(
+        reads.iter().any(|r| r.sectors == profile.chunk_sectors()),
+        "expected full {}-sector bulk read in {out_sub}: max={}",
+        profile.chunk_sectors(),
+        reads.iter().map(|r| r.sectors).max().unwrap_or(0)
+    );
+}
+
+#[test]
+fn optical_scsi_transport_rips_udf_bdmv_with_exact_opcodes_and_chunk_sector_limits() {
+    // Regression: verifies the full optical SCSI rip pipeline
+    // (ScsiOpticalTransport<MockScsi> -> RecoveringReader -> TransportSectorReader ->
+    // UdfBdmvSource -> RipSource -> Matroska muxer -> verify_mkv_bytes) enforces exact
+    // READ(10) 0x28 vs READ(12) 0xa8 opcodes and <= chunk_sectors transfers on both
+    // plaintext and AACS-encrypted UDF discs.
+    use uvrip_transport::{ReadCommand, ReadProfile};
+
+    let staging = TempDirGuard::new("scsi-e2e-stage");
+    let out_root = TempDirGuard::new("scsi-e2e-out");
+    write_synthetic_multi_clip_bdmv_dir(staging.path());
+    pad_m2ts_with_null_packets_to_sectors(&staging.path().join("BDMV/STREAM/00001.m2ts"), 120);
+    let plain_iso = build_udf_iso_bytes_from_bdmv_dir(staging.path(), "SCSI_PLAIN", false);
+
+    assert_optical_scsi_rip_case(
+        &plain_iso,
+        ReadProfile::COMPACT,
+        None,
+        out_root.path(),
+        "compact-read10-16",
+    );
+    assert_optical_scsi_rip_case(
+        &plain_iso,
+        ReadProfile::STANDARD,
+        None,
+        out_root.path(),
+        "standard-read12-32",
+    );
+    assert_optical_scsi_rip_case(
+        &plain_iso,
+        ReadProfile::new(ReadCommand::Read10, 37).unwrap(),
+        None,
+        out_root.path(),
+        "custom-read10-37",
+    );
+
+    // Encrypted UDF ISO via ScsiOpticalTransport with READ(10) 16 sectors:
+    // proves AACS decryption works end-to-end AND optical_drive_prepared avoids touching real /dev/sr0.
+    let enc_stage = TempDirGuard::new("scsi-e2e-enc");
+    let unit_key = [0x99u8; 16];
+    let keydb_line = setup_encrypted_bdmv_fixture(enc_stage.path(), &unit_key);
+    fs::copy(
+        staging.path().join("BDMV/STREAM/00001.m2ts"),
+        enc_stage.path().join("BDMV/STREAM/00001.m2ts"),
+    )
+    .unwrap();
+    encrypt_m2ts_clip_for_test(&enc_stage.path().join("BDMV/STREAM/00001.m2ts"), &unit_key);
+    let keydb_path = out_root.path().join("scsi-keydb.cfg");
+    fs::write(&keydb_path, keydb_line).unwrap();
+    let enc_iso = build_udf_iso_bytes_from_bdmv_dir(enc_stage.path(), "SCSI_ENC", true);
+    assert_optical_scsi_rip_case(
+        &enc_iso,
+        ReadProfile::COMPACT,
+        Some(keydb_path),
+        out_root.path(),
+        "encrypted-compact-read10-16",
+    );
+}
+
+#[test]
+fn cli_protected_uppercase_extensions_and_lowercase_bdmv_dirs_scan_rip_and_verify() {
+    // Regression: on case-sensitive Linux/macOS filesystems, protected BDMV folders with
+    // lowercase dirs (bdmv/playlist/clipinf/stream) and uppercase extensions (.MPLS/.CLPI/.M2TS)
+    // must scan, reuse --playlist + --expected-selection, decrypt, and verify cleanly.
+    let staging = TempDirGuard::new("ci-protected-staging");
+    let disc = TempDirGuard::new("ci-protected-disc");
+    let out = TempDirGuard::new("ci-protected-out");
+    let unit_key = [0x5Au8; 16];
+    let keydb_line = setup_encrypted_bdmv_fixture(staging.path(), &unit_key);
+
+    // Rebuild the encrypted BDMV fixture using lowercase directories + uppercase extensions.
+    fs::create_dir_all(disc.path().join("bdmv/playlist")).unwrap();
+    fs::create_dir_all(disc.path().join("bdmv/clipinf")).unwrap();
+    fs::create_dir_all(disc.path().join("bdmv/stream")).unwrap();
+    fs::create_dir_all(disc.path().join("aacs")).unwrap();
+    fs::copy(
+        staging.path().join("AACS/MKB_RO.INF"),
+        disc.path().join("aacs/mkb_ro.inf"),
+    )
+    .unwrap();
+    fs::copy(
+        staging.path().join("AACS/UNIT_KEY_RO.INF"),
+        disc.path().join("aacs/unit_key_ro.inf"),
+    )
+    .unwrap();
+    for entry in fs::read_dir(staging.path().join("BDMV/PLAYLIST")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+        fs::copy(entry.path(), disc.path().join("bdmv/playlist").join(name)).unwrap();
+    }
+    for entry in fs::read_dir(staging.path().join("BDMV/CLIPINF")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+        fs::copy(entry.path(), disc.path().join("bdmv/clipinf").join(name)).unwrap();
+    }
+    for entry in fs::read_dir(staging.path().join("BDMV/STREAM")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+        fs::copy(entry.path(), disc.path().join("bdmv/stream").join(name)).unwrap();
+    }
+
+    let keydb_path = out.path().join("keydb.cfg");
+    fs::write(&keydb_path, &keydb_line).unwrap();
+
+    let scan = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args(["scan", "--json", "--device", disc.path().to_str().unwrap()])
+        .output()
+        .expect("spawn scan on mixed-case encrypted dir");
+    assert_eq!(
+        scan.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let scan_stdout = String::from_utf8(scan.stdout).unwrap();
+    let result_line = scan_stdout.lines().last().unwrap();
+    let scan_frame: ScanResultFrame = serde_json::from_str(result_line).unwrap();
+    assert_eq!(scan_frame.titles.len(), 1);
+    let title = &scan_frame.titles[0];
+    let selection = scan_frame.selection_ids.get(&title.index).unwrap();
+
+    let rip = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args([
+            "rip",
+            "--json",
+            "--device",
+            disc.path().to_str().unwrap(),
+            "--title",
+            &title.index.to_string(),
+            "--playlist",
+            &title.playlist,
+            "--expected-selection",
+            selection,
+            "--keydb",
+            keydb_path.to_str().unwrap(),
+            "--output",
+            out.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn rip on mixed-case encrypted dir");
+    assert_eq!(
+        rip.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rip.stderr)
+    );
+    let rip_stdout = String::from_utf8(rip.stdout).unwrap();
+    let rip_frame: RipResultFrame =
+        serde_json::from_str(rip_stdout.lines().last().unwrap()).unwrap();
+    let report = uvrip_mkv_verify::verify_mkv_file(Path::new(&rip_frame.path)).unwrap();
+    assert!(report.passed, "issues={:?}", report.issues);
+}
+
+#[test]
+fn cli_check_keys_validates_encrypted_udf_iso_via_udf_fallback() {
+    // Regression: check-keys must validate keys against unmounted UDF ISOs (not just mounted dirs).
+    let staging = TempDirGuard::new("check-keys-udf-stage");
+    let out = TempDirGuard::new("check-keys-udf-out");
+    let unit_key = [0x77u8; 16];
+    let keydb_line = setup_encrypted_bdmv_fixture(staging.path(), &unit_key);
+    let iso_bytes = build_udf_iso_bytes_from_bdmv_dir(staging.path(), "CHECK_KEYS_UDF", true);
+    let iso_path = out.path().join("protected.iso");
+    fs::write(&iso_path, iso_bytes).unwrap();
+    let keydb_path = out.path().join("KEYDB.cfg");
+    fs::write(&keydb_path, keydb_line).unwrap();
+
+    let output = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args([
+            "check-keys",
+            "--json",
+            "--device",
+            iso_path.to_str().unwrap(),
+            "--clip",
+            "BDMV/STREAM/00001.m2ts",
+            "--keydb",
+            keydb_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn check-keys on UDF ISO");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["type"], "result");
+    assert_eq!(parsed["protected_sample_verified"], true);
+    assert!(parsed["protected_units_validated"].as_u64().unwrap_or(0) > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_binary_rejects_non_utf8_argument_with_exit_code_2_without_panicking() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let bad_arg = OsString::from_vec(b"/tmp/invalid-\xff-path".to_vec());
+    let output = Command::new(BIN)
+        .arg("scan")
+        .arg("--device")
+        .arg(bad_arg)
+        .output()
+        .expect("spawn uvrip with non-UTF-8 arg");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "non-UTF-8 argv must exit with code 2, not panic; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("panicked"),
+        "must not panic on non-UTF-8 argv"
+    );
 }

@@ -2,30 +2,32 @@
 //! `MockOpticalTransport` fault modes, OS transfer limits, drive leases, atomic
 //! `.partial` staging, storage reservations, and multi-drive rip coordination.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use uvrip_testgen::mock_transport::{
     MockOpticalTransport, ReadRequest, TransportError as MockErr, TransportFault,
 };
 use uvrip_transport::{
-    clamp_linux_transfer, clamp_macos_transfer, clamp_windows_transfer, decode_wdk_ioctl_access,
-    parse_max_hw_sectors_kb, probe_filesystem_space, probe_publication_mode,
-    validate_transfer_length, AdapterLimits, CancelFlag, CoordinatorError, Crc32SectorVerifier,
-    DaClaimOutcome, DaUnmountOutcome, DamageCause, DriveKey, DriveLeaseRegistry,
-    ExclusiveAccessOutcome, ExtentRange, LeaseError, LeaseKind, LimitsError, MacOsAcquireError,
-    MacOsAcquirePlan, MacOsAcquireStep, NoopIntegrityVerifier, OpticalReadTransport,
-    PartialFileGuard, RawReadOutcome, ReadFlags, RecoveringReader, RecoveryConfig, RecoveryError,
-    RecoveryMode, RipCoordinator, SenseCode, SpeedPreset, StorageError, StorageReservationTracker,
-    TransportError, WdkIoctlAccess, DEFAULT_HEADROOM_BYTES, DVD_ECC_BLOCK_SECTORS,
-    IOCTL_CDROM_SET_SPEED, IOCTL_SCSI_PASS_THROUGH_DIRECT, IOCTL_STORAGE_CHECK_VERIFY2,
-    IOCTL_STORAGE_QUERY_PROPERTY, LINUX_UDEV_RULE, MIN_DISPLACEMENT_SEEK_SECTORS,
-    OPTICAL_SECTOR_BYTES,
+    clamp_linux_transfer, clamp_linux_transfer_with_segments, clamp_macos_transfer,
+    clamp_windows_transfer, decode_wdk_ioctl_access, parse_max_hw_sectors_kb,
+    probe_filesystem_space, probe_publication_mode, validate_transfer_length, AdapterLimits,
+    CancelFlag, CoordinatorError, Crc32SectorVerifier, DaClaimOutcome, DaUnmountOutcome,
+    DamageCause, DriveKey, DriveLeaseRegistry, ExclusiveAccessOutcome, ExtentRange, LeaseError,
+    LeaseKind, LimitsError, MacOsAcquireError, MacOsAcquirePlan, MacOsAcquireStep,
+    NoopIntegrityVerifier, OpticalReadTransport, PartialFileGuard, PersistentRetry, RawReadOutcome,
+    ReadFlags, RecoveringReader, RecoveryConfig, RecoveryError, RecoveryMode, RipCoordinator,
+    SenseCode, SpeedPreset, StorageError, StorageReservationTracker, TransportError,
+    WdkIoctlAccess, DA_RETURN_EXCLUSIVE_ACCESS, DA_RETURN_NOT_PERMITTED, DEFAULT_HEADROOM_BYTES,
+    DVD_ECC_BLOCK_SECTORS, IOCTL_CDROM_SET_SPEED, IOCTL_SCSI_PASS_THROUGH_DIRECT,
+    IOCTL_STORAGE_CHECK_VERIFY2, IOCTL_STORAGE_QUERY_PROPERTY, IO_RETURN_BUSY, LINUX_UDEV_RULE,
+    MIN_DISPLACEMENT_SEEK_SECTORS, OPTICAL_SECTOR_BYTES,
 };
 
 fn make_sector(lba: u32) -> [u8; OPTICAL_SECTOR_BYTES] {
@@ -59,12 +61,18 @@ struct MockTransportAdapter {
     faulty: MockOpticalTransport,
     clean: Option<MockOpticalTransport>,
     heal_on_fua: bool,
+    after_reset: Option<MockOpticalTransport>,
     heal_after_seeks: Option<usize>,
+    heal_after_read_at: Option<u64>,
     healed: bool,
     identity_ok: bool,
+    reset_error: Option<TransportError>,
+    reset_error_queue: VecDeque<TransportError>,
+    speed_error: Option<TransportError>,
     speed_history: Vec<SpeedPreset>,
     seek_history: Vec<u64>,
     single_read_lbas: Vec<u64>,
+    multi_read_lbas: Vec<u64>,
     reset_calls: usize,
     identity_checks: usize,
 }
@@ -75,12 +83,18 @@ impl MockTransportAdapter {
             faulty,
             clean: None,
             heal_on_fua: false,
+            after_reset: None,
             heal_after_seeks: None,
+            heal_after_read_at: None,
             healed: false,
             identity_ok: true,
+            reset_error: None,
+            reset_error_queue: VecDeque::new(),
+            speed_error: None,
             speed_history: Vec::new(),
             seek_history: Vec::new(),
             single_read_lbas: Vec::new(),
+            multi_read_lbas: Vec::new(),
             reset_calls: 0,
             identity_checks: 0,
         }
@@ -105,6 +119,18 @@ impl MockTransportAdapter {
         self.identity_ok = ok;
         self
     }
+
+    /// Heals once a read starts at or past `lba`, as a spot the drive reads
+    /// after moving away from it.
+    fn with_heal_after_read_at(mut self, lba: u64) -> Self {
+        self.heal_after_read_at = Some(lba);
+        self
+    }
+
+    fn with_speed_refused(mut self) -> Self {
+        self.speed_error = Some(TransportError::Sense(SenseCode::INVALID_CDB_FIELD));
+        self
+    }
 }
 
 impl OpticalReadTransport for MockTransportAdapter {
@@ -116,6 +142,14 @@ impl OpticalReadTransport for MockTransportAdapter {
     ) -> Result<RawReadOutcome, TransportError> {
         if sector_count == 1 {
             self.single_read_lbas.push(lba);
+        } else {
+            self.multi_read_lbas.push(lba);
+        }
+        if self
+            .heal_after_read_at
+            .is_some_and(|threshold| lba >= threshold)
+        {
+            self.healed = true;
         }
         if self.heal_on_fua && flags.fua {
             self.healed = true;
@@ -163,7 +197,7 @@ impl OpticalReadTransport for MockTransportAdapter {
 
     fn set_speed(&mut self, preset: SpeedPreset) -> Result<(), TransportError> {
         self.speed_history.push(preset);
-        Ok(())
+        self.speed_error.clone().map_or(Ok(()), Err)
     }
 
     fn displacement_seek(&mut self, target_lba: u64) -> Result<(), TransportError> {
@@ -173,7 +207,16 @@ impl OpticalReadTransport for MockTransportAdapter {
 
     fn reset_handle(&mut self) -> Result<(), TransportError> {
         self.reset_calls += 1;
+        if let Some(err) = self.reset_error_queue.pop_front() {
+            return Err(err);
+        }
+        if let Some(err) = &self.reset_error {
+            return Err(err.clone());
+        }
         self.faulty.reconfirm_volatile_state();
+        if let Some(next) = self.after_reset.take() {
+            self.faulty = next;
+        }
         Ok(())
     }
 
@@ -642,6 +685,13 @@ fn unit_attention_reset_verifies_identity_and_enforces_reset_cap() {
     ));
     assert_eq!(swapped_reader.transport().reset_calls, 1);
     assert_eq!(swapped_reader.transport().identity_checks, 1);
+    assert!(matches!(
+        swapped_reader.read_range(32, 1),
+        Err(RecoveryError::Transport {
+            error: TransportError::IdentityChanged,
+            ..
+        })
+    ));
     // Must not issue a second read after identity failure.
     assert_eq!(swapped_reader.transport().faulty.total_reads(), 1);
 
@@ -667,6 +717,13 @@ fn unit_attention_reset_verifies_identity_and_enforces_reset_cap() {
         }
     ));
     assert_eq!(capped_reader.session_resets(), 2);
+    assert!(matches!(
+        capped_reader.read_range(5, 1),
+        Err(RecoveryError::Transport {
+            error: TransportError::ResetLimitExceeded,
+            ..
+        })
+    ));
     assert_eq!(capped_reader.transport().reset_calls, 2);
 }
 
@@ -862,14 +919,30 @@ fn adapter_limits_enforce_os_clamping_and_macos_multisegment_fix() {
         Err(LimitsError::BelowSingleSector { clamped_bytes: 0 })
     ));
 
-    // macOS regression: multi-segment formula fixes old single-segment 4 KiB bug!
-    // 32 segments * min(16 KiB page, 4 KiB seg) = 128 KiB (not 4 KiB or 64 KiB!).
+    // macOS regression: multi-segment formula reserves 1 segment for unaligned heap
+    // buffers (matching Windows) and clamps downward only so small controllers are never overrun.
+    // 32 segments * min(16 KiB page, 4 KiB seg) -> (32 - 1) * 4 KiB = 124 KiB; 33 segments -> 128 KiB.
     assert_eq!(
         clamp_macos_transfer(256 * 1024, 32, 4096, 16_384),
+        124 * 1024
+    );
+    assert_eq!(
+        clamp_macos_transfer(256 * 1024, 33, 4096, 16_384),
         128 * 1024
     );
-    // Lower clamp to 64 KiB and upper clamp to 512 KiB.
-    assert_eq!(clamp_macos_transfer(32 * 1024, 16, 4096, 16_384), 64 * 1024);
+    // 32 KiB controller limit MUST stay 32 KiB (never clamped upward to 64 KiB).
+    assert_eq!(clamp_macos_transfer(32 * 1024, 16, 4096, 16_384), 32 * 1024);
+    // Zero transfer or single segment returns 0 -> Err(BelowSingleSector).
+    assert_eq!(clamp_macos_transfer(0, 16, 4096, 16_384), 0);
+    assert!(matches!(
+        AdapterLimits::for_macos(0, 16, 4096, 16_384),
+        Err(LimitsError::BelowSingleSector { clamped_bytes: 0 })
+    ));
+    assert!(matches!(
+        AdapterLimits::for_macos(256 * 1024, 1, 4096, 16_384),
+        Err(LimitsError::BelowSingleSector { clamped_bytes: 0 })
+    ));
+    // Upper cap at 512 KiB.
     assert_eq!(
         clamp_macos_transfer(2 * 1024 * 1024, 64, 65_536, 16_384),
         512 * 1024
@@ -882,6 +955,23 @@ fn adapter_limits_enforce_os_clamping_and_macos_multisegment_fix() {
     assert_eq!(parse_max_hw_sectors_kb("128\n"), Ok(128));
     assert_eq!(clamp_linux_transfer(127, 256 * 1024), 126 * 1024);
     assert_eq!(clamp_linux_transfer(512, 256 * 1024), 256 * 1024);
+    // Linux segment-aware clamping reserves 1 segment for unaligned buffers.
+    assert_eq!(
+        clamp_linux_transfer_with_segments(512, 32, 4096, 256 * 1024),
+        124 * 1024
+    );
+    assert_eq!(
+        clamp_linux_transfer_with_segments(512, 33, 4096, 256 * 1024),
+        128 * 1024
+    );
+    let linux_seg = AdapterLimits::for_linux_with_segments(512, 32, 4096, 256 * 1024)
+        .expect("valid linux segment limits");
+    assert_eq!(linux_seg.max_transfer_bytes, 124 * 1024);
+    assert_eq!(linux_seg.max_sectors, 62);
+    assert!(matches!(
+        AdapterLimits::for_linux_with_segments(512, 1, 4096, 256 * 1024),
+        Err(LimitsError::BelowSingleSector { clamped_bytes: 0 })
+    ));
     let linux = AdapterLimits::for_linux_sysfs("  128\n", 256 * 1024).expect("valid linux sysfs");
     assert_eq!(linux.max_transfer_bytes, 128 * 1024);
     assert_eq!(linux.max_sectors, 64);
@@ -914,9 +1004,9 @@ fn adapter_limits_enforce_os_clamping_and_macos_multisegment_fix() {
 }
 
 #[test]
-fn macos_acquire_plan_continues_on_not_privileged_claim_and_retries_exclusive_twice() {
-    // Regression: standard console users receive kDAReturnNotPrivileged from DADiskClaim;
-    // acquisition MUST fall through to ObtainExclusiveAccess with 2x retry rather than aborting.
+fn macos_acquire_plan_continues_on_not_privileged_claim_and_retries_exclusive_six_times() {
+    // Regression: standard console users receive kDAReturnNotPrivileged / kDAReturnNotPermitted
+    // from DADiskClaim; acquisition MUST fall through to ObtainExclusiveAccess with 6x retry.
     let mut plan = MacOsAcquirePlan::new(true);
     assert_eq!(
         plan.next_step(),
@@ -930,7 +1020,7 @@ fn macos_acquire_plan_continues_on_not_privileged_claim_and_retries_exclusive_tw
         Ok(MacOsAcquireStep::ClaimBestEffort)
     );
     assert_eq!(
-        plan.on_claim(DaClaimOutcome::NotPrivileged),
+        plan.on_claim(DaClaimOutcome::from_status(DA_RETURN_NOT_PERMITTED)),
         Ok(MacOsAcquireStep::ObtainExclusiveAccess {
             attempt: 0,
             backoff_ms: 0,
@@ -939,47 +1029,74 @@ fn macos_acquire_plan_continues_on_not_privileged_claim_and_retries_exclusive_tw
     assert!(plan.claim_skipped_not_privileged());
     assert!(!plan.was_claimed());
 
-    // Two transient busy failures trigger retries 1 and 2; 3rd attempt acquires.
-    assert_eq!(
-        plan.on_exclusive_access(ExclusiveAccessOutcome::BusyTransient),
-        Ok(MacOsAcquireStep::ObtainExclusiveAccess {
-            attempt: 1,
-            backoff_ms: 150,
-        })
-    );
-    assert_eq!(
-        plan.on_exclusive_access(ExclusiveAccessOutcome::BusyTransient),
-        Ok(MacOsAcquireStep::ObtainExclusiveAccess {
-            attempt: 2,
-            backoff_ms: 150,
-        })
-    );
+    // Six transient busy failures (including IO_RETURN_BUSY 0xE000_02D5) trigger retries 1..=6;
+    // the 7th attempt acquires cleanly.
+    for attempt in 1..=6u8 {
+        let outcome = if attempt % 2 == 0 {
+            ExclusiveAccessOutcome::from_status(IO_RETURN_BUSY)
+        } else {
+            ExclusiveAccessOutcome::BusyTransient
+        };
+        assert_eq!(
+            plan.on_exclusive_access(outcome),
+            Ok(MacOsAcquireStep::ObtainExclusiveAccess {
+                attempt,
+                backoff_ms: 150,
+            })
+        );
+    }
     assert_eq!(
         plan.on_exclusive_access(ExclusiveAccessOutcome::Acquired),
         Ok(MacOsAcquireStep::Acquired {
             claimed: false,
             claim_skipped_not_privileged: true,
-            exclusive_attempts: 3,
+            exclusive_attempts: 7,
         })
     );
     assert!(plan.is_acquired());
 
-    // Exhausting all 3 attempts (initial + 2 retries) fails cleanly.
+    // Exhausting all 7 attempts (initial + 6 retries) fails cleanly.
     let mut exhausted = MacOsAcquirePlan::new(false);
     assert!(matches!(
         exhausted.next_step(),
         MacOsAcquireStep::ObtainExclusiveAccess { attempt: 0, .. }
     ));
-    assert!(exhausted
-        .on_exclusive_access(ExclusiveAccessOutcome::BusyTransient)
-        .is_ok());
-    assert!(exhausted
-        .on_exclusive_access(ExclusiveAccessOutcome::BusyTransient)
-        .is_ok());
+    for _ in 0..6 {
+        assert!(exhausted
+            .on_exclusive_access(ExclusiveAccessOutcome::Failed(IO_RETURN_BUSY))
+            .is_ok());
+    }
     assert_eq!(
         exhausted.on_exclusive_access(ExclusiveAccessOutcome::BusyTransient),
-        Err(MacOsAcquireError::ExclusiveAccessExhausted { attempts: 3 })
+        Err(MacOsAcquireError::ExclusiveAccessExhausted { attempts: 7 })
     );
+
+    // DA_RETURN_EXCLUSIVE_ACCESS (0xF8DA_0004) maps to ClaimBusy (both via from_status and Failed).
+    for outcome in [
+        DaClaimOutcome::from_status(DA_RETURN_EXCLUSIVE_ACCESS),
+        DaClaimOutcome::Failed(DA_RETURN_EXCLUSIVE_ACCESS),
+    ] {
+        let mut claim_busy = MacOsAcquirePlan::new(true);
+        assert!(claim_busy.on_unmount(DaUnmountOutcome::Unmounted).is_ok());
+        assert_eq!(
+            claim_busy.on_claim(outcome),
+            Err(MacOsAcquireError::ClaimBusy)
+        );
+    }
+
+    // DA_RETURN_NOT_PERMITTED (0xF8DA_0008) passed directly in Failed also falls through cleanly.
+    let mut claim_not_perm = MacOsAcquirePlan::new(true);
+    assert!(claim_not_perm
+        .on_unmount(DaUnmountOutcome::Unmounted)
+        .is_ok());
+    assert_eq!(
+        claim_not_perm.on_claim(DaClaimOutcome::Failed(DA_RETURN_NOT_PERMITTED)),
+        Ok(MacOsAcquireStep::ObtainExclusiveAccess {
+            attempt: 0,
+            backoff_ms: 0,
+        })
+    );
+    assert!(claim_not_perm.claim_skipped_not_privileged());
 
     // Busy unmount fails cleanly without escalating to force unmount.
     let mut busy_unmount = MacOsAcquirePlan::new(true);
@@ -1346,4 +1463,796 @@ fn session_persists_fua_fallback_and_reset_cap_and_coalesces_contiguous_damage()
             ..
         }
     ));
+}
+
+// ---------------------------------------------------------------------------
+// PersistentRetry: harder Stage 3 retries for spots the first passes cannot read
+// ---------------------------------------------------------------------------
+
+/// A 4096-sector disc with a 64-sector far read 1000 sectors away and no rests.
+fn persistent_config(persistent: PersistentRetry) -> RecoveryConfig {
+    RecoveryConfig {
+        chunk_sectors: 32,
+        persistent: Some(persistent),
+        ..RecoveryConfig::default()
+    }
+}
+
+fn quick_persistent() -> PersistentRetry {
+    PersistentRetry {
+        far_read_sectors: 64,
+        far_read_distance_sectors: 1000,
+        rest: Duration::ZERO,
+        ..PersistentRetry::default()
+    }
+}
+
+fn unrecoverable_stats(
+    err: RecoveryError,
+    expected_lba: u64,
+) -> Box<uvrip_transport::RecoveryStats> {
+    match err {
+        RecoveryError::UnrecoverableSector { lba, stats, .. } => {
+            assert_eq!(lba, expected_lba);
+            stats
+        }
+        other => panic!("expected UnrecoverableSector, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_spot_only_a_far_read_clears_fails_with_basic_retries_and_recovers_with_persistent_ones() {
+    let spot_disc = || {
+        let (mut faulty, truth, _) = populated_mock(4096);
+        let (clean, _, _) = populated_mock(4096);
+        faulty.inject_fault(TransportFault::MediumError {
+            lba: 2000,
+            sense: (0x03, 0x11, 0x05),
+        });
+        let adapter = MockTransportAdapter::new(faulty)
+            .with_clean_backup(clean)
+            .with_heal_after_read_at(2900);
+        (adapter, truth)
+    };
+
+    // FUA rereads alone never move the drive away, so five of them fail.
+    let (adapter, _) = spot_disc();
+    let mut basic = RecoveringReader::new(
+        adapter,
+        NoopIntegrityVerifier,
+        RecoveryConfig {
+            chunk_sectors: 32,
+            ..RecoveryConfig::default()
+        },
+    );
+    let stats = unrecoverable_stats(basic.read_range(1984, 32).unwrap_err(), 2000);
+    assert_eq!(stats.retry_passes, 5);
+    assert_eq!(stats.far_reads, 0);
+
+    // Passes 3 and 4 read 1000 sectors toward the disc's start; pass 5 reads
+    // toward its end, past 2900, and the spot then reads.
+    let (adapter, truth) = spot_disc();
+    let mut persistent = RecoveringReader::new(
+        adapter,
+        NoopIntegrityVerifier,
+        persistent_config(quick_persistent()),
+    )
+    .with_disc_sectors(4096);
+    let out = persistent
+        .read_range(1984, 32)
+        .expect("a far read toward the disc's end clears the spot");
+    let range = 1984 * OPTICAL_SECTOR_BYTES..2016 * OPTICAL_SECTOR_BYTES;
+    assert_eq!(out.data, truth[range]);
+    assert_eq!(out.stats.retry_passes, 5);
+    // The first attempt is the original span, before isolating LBA 2000.
+    assert_eq!(out.stats.far_reads, 4);
+    assert_eq!(out.stats.block_retry_reads, 3);
+    let far_starts: Vec<u64> = persistent
+        .transport()
+        .multi_read_lbas
+        .iter()
+        .copied()
+        .filter(|&lba| lba == 984 || lba == 1000 || lba == 3000)
+        .collect();
+    assert_eq!(far_starts, vec![984, 1000, 1000, 3000]);
+    // 2x and 1x, then full speed, 2x and 1x, then 2x for the stretch after the
+    // failed read instead of full speed.
+    assert_eq!(
+        persistent.transport().speed_history,
+        vec![
+            SpeedPreset::Medium2x,
+            SpeedPreset::Slow1x,
+            SpeedPreset::Max,
+            SpeedPreset::Medium2x,
+            SpeedPreset::Slow1x,
+            SpeedPreset::Medium2x,
+        ]
+    );
+}
+
+#[test]
+fn partial_displacements_on_both_sides_move_the_next_pass_to_readable_media() {
+    for capacity in [3050, 4096] {
+        let (mut faulty, truth, _) = populated_mock(4096);
+        let (clean, _, _) = populated_mock(4096);
+        // The first seek in either direction succeeds for only half the requested
+        // length. Repeating those two seeks never clears the target.
+        for lba in [1984, 1504, 2528] {
+            faulty.inject_fault(TransportFault::MediumError {
+                lba,
+                sense: (3, 0x11, 5),
+            });
+        }
+        let adapter = MockTransportAdapter::new(faulty)
+            .with_clean_backup(clean)
+            .with_heal_after_read_at(2900);
+        let mut reader = RecoveringReader::new(
+            adapter,
+            NoopIntegrityVerifier,
+            persistent_config(PersistentRetry {
+                max_passes: 6,
+                far_read_distance_sectors: 512,
+                ..quick_persistent()
+            }),
+        )
+        .with_disc_sectors(capacity);
+        let result = reader.read_range(1984, 32);
+        if capacity == 3050 {
+            // The first piece at 3008 would fit but the 64-sector span would not.
+            unrecoverable_stats(result.unwrap_err(), 1984);
+        } else {
+            let out = result.expect("move beyond both failing displacement windows");
+            assert_eq!(
+                out.data,
+                truth[1984 * OPTICAL_SECTOR_BYTES..2016 * OPTICAL_SECTOR_BYTES]
+            );
+        }
+        let reads = &reader.transport().multi_read_lbas;
+        for failed in [1504, 2528] {
+            assert_eq!(reads.iter().filter(|&&lba| lba == failed).count(), 1);
+        }
+        assert!(reads.iter().all(|&start| start + 32 <= capacity));
+    }
+}
+
+#[test]
+fn a_still_unreadable_ecc_block_changes_direction_before_repeating_a_full_sweep() {
+    let (mut faulty, _, _) = populated_mock(1200);
+    for lba in 96..128 {
+        faulty.inject_fault(TransportFault::MediumError {
+            lba,
+            sense: (3, 0x11, 5),
+        });
+    }
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty),
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            max_passes: 6,
+            ..quick_persistent()
+        }),
+    )
+    .with_disc_sectors(1200);
+    let stats = unrecoverable_stats(reader.read_range(96, 32).unwrap_err(), 96);
+    assert_eq!(stats.unrecoverable_sectors, 32);
+    let singles = &reader.transport().single_read_lbas;
+    assert_eq!(&singles[..32], &(96..128).collect::<Vec<_>>());
+    assert_eq!(
+        &singles[32..],
+        &[127, 96],
+        "try both ends before spending the budget on the same unreadable block"
+    );
+}
+
+#[test]
+fn a_partial_single_sector_recovery_survives_the_next_successful_block_read() {
+    let (mut faulty, truth, _) = populated_mock(4096);
+    let (mut partial, _, _) = populated_mock(4096);
+    let (mut clean, _, _) = populated_mock(4096);
+    for lba in 1984..2016 {
+        faulty.inject_fault(TransportFault::MediumError {
+            lba,
+            sense: (3, 0x11, 5),
+        });
+        if lba != 2015 {
+            partial.inject_fault(TransportFault::MediumError {
+                lba,
+                sense: (3, 0x11, 5),
+            });
+        }
+    }
+    // After reopen the last sector reads. A subsequent whole block has a
+    // different copy of that sector, which must not replace the first one.
+    clean.write_sector(2015, [0x55; OPTICAL_SECTOR_BYTES]);
+    let mut adapter = MockTransportAdapter::new(faulty)
+        .with_clean_backup(clean)
+        .with_heal_after_read_at(2900);
+    adapter.after_reset = Some(partial);
+    let mut reader = RecoveringReader::new(
+        adapter,
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            reopen_after_passes: 2,
+            max_passes: 5,
+            ..quick_persistent()
+        }),
+    )
+    .with_disc_sectors(4096);
+    let out = reader.read_range(1984, 32).unwrap();
+    assert_eq!(
+        out.data,
+        truth[1984 * OPTICAL_SECTOR_BYTES..2016 * OPTICAL_SECTOR_BYTES]
+    );
+    assert_eq!(&reader.transport().single_read_lbas[32..], &[2015, 2014]);
+    assert_eq!(out.stats.recovered_sectors, 32);
+}
+
+#[test]
+fn salvage_still_probes_the_interior_of_a_damaged_block() {
+    let (mut faulty, _, _) = populated_mock(1200);
+    for lba in 96..128 {
+        faulty.inject_fault(TransportFault::MediumError {
+            lba,
+            sense: (3, 0x11, 5),
+        });
+    }
+    let mut config = persistent_config(PersistentRetry {
+        max_passes: 4,
+        ..quick_persistent()
+    });
+    config.mode = RecoveryMode::Salvage;
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty),
+        NoopIntegrityVerifier,
+        config,
+    )
+    .with_disc_sectors(1200);
+    let out = reader.read_range(96, 32).unwrap();
+    assert_eq!(out.damage_map.total_damaged_sectors(), 32);
+    let singles = &reader.transport().single_read_lbas;
+    assert_eq!(&singles[32..], &(96..128).rev().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_spot_that_stays_bad_is_reopened_once_and_still_fails_closed() {
+    let (mut faulty, _, _) = populated_mock(4096);
+    faulty.inject_fault(TransportFault::MediumError {
+        lba: 2000,
+        sense: (0x03, 0x11, 0x05),
+    });
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty),
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            max_passes: 8,
+            reopen_after_passes: 4,
+            ..quick_persistent()
+        }),
+    )
+    .with_disc_sectors(4096);
+
+    let stats = unrecoverable_stats(reader.read_range(1984, 32).unwrap_err(), 2000);
+    assert_eq!(stats.retry_passes, 8);
+    assert_eq!(stats.far_reads, 7);
+    assert_eq!(stats.block_retry_reads, 4);
+    assert_eq!(stats.reopens, 1);
+    assert_eq!(
+        reader.transport().speed_history.last(),
+        Some(&SpeedPreset::Max)
+    );
+    assert_eq!(reader.transport().reset_calls, 1);
+    assert_eq!(reader.transport().identity_checks, 1);
+    // The reopen does not use up the resets the drive may still report.
+    assert_eq!(reader.session_resets(), 0);
+}
+
+#[test]
+fn a_rejected_normal_command_retries_the_exact_range_once_after_verified_reopen() {
+    for returns in [false, true] {
+        let (mut faulty, truth, _) = populated_mock(256);
+        let (clean, _, _) = populated_mock(256);
+        faulty.inject_fault(TransportFault::MediumError {
+            lba: 32,
+            sense: (0x05, 0x24, 0x00),
+        });
+        let mut adapter = MockTransportAdapter::new(faulty);
+        adapter.after_reset = returns.then_some(clean);
+        let mut reader = RecoveringReader::new(
+            adapter,
+            NoopIntegrityVerifier,
+            persistent_config(quick_persistent()),
+        );
+        reader.read_range(0, 32).unwrap();
+        let result = reader.read_range(32, 32);
+        if returns {
+            assert_eq!(
+                result.unwrap().data,
+                truth[32 * OPTICAL_SECTOR_BYTES..64 * OPTICAL_SECTOR_BYTES]
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(RecoveryError::Transport {
+                    error: TransportError::Sense(SenseCode::INVALID_CDB_FIELD),
+                    ..
+                })
+            ));
+            assert!(reader.read_range(64, 32).is_err());
+        }
+        assert_eq!(reader.transport().multi_read_lbas, [0, 32, 32]);
+        assert!(
+            reader.transport().single_read_lbas.is_empty(),
+            "no single-sector retries"
+        );
+        assert!(
+            reader.transport().speed_history.is_empty(),
+            "no speed changes"
+        );
+        assert_eq!(reader.transport().identity_checks, 1);
+    }
+}
+
+#[test]
+fn failed_reopen_stops_udf_fallback_reads_and_keeps_the_first_error() {
+    let (mut faulty, _, _) = populated_mock(4096);
+    faulty.inject_fault(TransportFault::MediumError {
+        lba: 321,
+        sense: (0x03, 0x11, 0x05),
+    });
+    let failed = TransportError::Io("cannot reopen device".into());
+    let mut adapter = MockTransportAdapter::new(faulty);
+    adapter.reset_error = Some(failed.clone());
+    let mut reader = RecoveringReader::new(
+        adapter,
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            max_passes: 8,
+            reopen_after_passes: 4,
+            ..quick_persistent()
+        }),
+    )
+    .with_disc_sectors(4096);
+    for lba in [321, 4095, 321] {
+        let err = reader.read_range(lba, 1).unwrap_err();
+        assert!(matches!(err, RecoveryError::Transport { error, .. } if error == failed));
+    }
+    assert_eq!(reader.transport().reset_calls, 1);
+    assert_eq!(reader.transport().identity_checks, 0);
+    assert!(!reader.transport().single_read_lbas.contains(&4095));
+}
+
+#[test]
+fn spot_and_session_time_limits_stop_retries_after_the_first_two_passes() {
+    for persistent in [
+        PersistentRetry {
+            spot_budget: Duration::ZERO,
+            ..quick_persistent()
+        },
+        PersistentRetry {
+            session_budget: Duration::ZERO,
+            ..quick_persistent()
+        },
+    ] {
+        let (mut faulty, _, _) = populated_mock(4096);
+        faulty.inject_fault(TransportFault::MediumError {
+            lba: 2000,
+            sense: (0x03, 0x11, 0x05),
+        });
+        let mut reader = RecoveringReader::new(
+            MockTransportAdapter::new(faulty),
+            NoopIntegrityVerifier,
+            persistent_config(persistent),
+        );
+        let stats = unrecoverable_stats(reader.read_range(1984, 32).unwrap_err(), 2000);
+        assert_eq!(stats.retry_passes, 2);
+        assert_eq!(stats.far_reads, 0);
+    }
+}
+
+#[test]
+fn reads_stay_at_reduced_speed_for_the_stretch_after_a_failed_read() {
+    let (mut faulty, _, _) = populated_mock(512);
+    let (clean, _, _) = populated_mock(512);
+    faulty.inject_fault(TransportFault::MediumError {
+        lba: 10,
+        sense: (0x03, 0x11, 0x05),
+    });
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty)
+            .with_clean_backup(clean)
+            .with_heal_on_fua(),
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            slow_stretch_sectors: 200,
+            ..quick_persistent()
+        }),
+    )
+    .with_startup_speed_reset();
+
+    reader.transport_mut().speed_error = Some(TransportError::Io("busy at startup".into()));
+    reader
+        .read_range(256, 1)
+        .expect("a speed refusal is nonfatal");
+    reader.transport_mut().speed_error = None;
+
+    reader
+        .read_range(0, 32)
+        .expect("the first FUA reread clears LBA 10");
+    assert_eq!(reader.current_speed(), SpeedPreset::Medium2x);
+    reader
+        .read_range(200, 32)
+        .expect("clean read inside the stretch");
+    assert_eq!(reader.current_speed(), SpeedPreset::Medium2x);
+    // The stretch ends 200 sectors after the failed read, at 232.
+    reader
+        .read_range(232, 32)
+        .expect("clean read past the stretch");
+    assert_eq!(reader.current_speed(), SpeedPreset::Max);
+    assert_eq!(
+        reader.transport().speed_history,
+        vec![SpeedPreset::Max, SpeedPreset::Medium2x, SpeedPreset::Max]
+    );
+}
+
+#[test]
+fn reset_during_speed_restore_requires_identity_before_the_next_read() {
+    let (mut faulty, _, _) = populated_mock(512);
+    let (clean, _, _) = populated_mock(512);
+    faulty.inject_fault(TransportFault::MediumError {
+        lba: 10,
+        sense: (0x03, 0x11, 0x05),
+    });
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty)
+            .with_clean_backup(clean)
+            .with_heal_on_fua()
+            .with_identity_ok(false),
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            slow_stretch_sectors: 200,
+            ..quick_persistent()
+        }),
+    );
+    reader.read_range(0, 32).unwrap();
+    let reads_before = reader.transport().multi_read_lbas.len();
+    reader.transport_mut().speed_error =
+        Some(TransportError::Sense(SenseCode::UNIT_ATTENTION_RESET));
+    assert!(matches!(
+        reader.read_range(232, 32),
+        Err(RecoveryError::Transport {
+            error: TransportError::IdentityChanged,
+            ..
+        })
+    ));
+    assert_eq!(reader.transport().identity_checks, 1);
+    assert_eq!(reader.transport().multi_read_lbas.len(), reads_before);
+}
+
+#[test]
+fn a_speed_the_drive_refused_is_not_asked_for_again() {
+    let (mut faulty, _, _) = populated_mock(4096);
+    faulty.inject_fault(TransportFault::MediumError {
+        lba: 2000,
+        sense: (0x03, 0x11, 0x05),
+    });
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty).with_speed_refused(),
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            max_passes: 6,
+            ..quick_persistent()
+        }),
+    )
+    .with_startup_speed_reset();
+    let clean = reader.read_range(0, 32).expect("speed control is optional");
+    assert_eq!(clean.stats.speed_refusals, 1);
+    let stats = unrecoverable_stats(reader.read_range(1984, 32).unwrap_err(), 2000);
+    assert_eq!(stats.speed_refusals, 2);
+    assert_eq!(
+        reader.transport().speed_history,
+        vec![SpeedPreset::Max, SpeedPreset::Medium2x, SpeedPreset::Slow1x]
+    );
+}
+
+#[test]
+fn cancelling_stops_a_rest_between_retry_passes() {
+    let (mut faulty, _, _) = populated_mock(4096);
+    faulty.inject_fault(TransportFault::MediumError {
+        lba: 2000,
+        sense: (0x03, 0x11, 0x05),
+    });
+    let cancel = CancelFlag::new();
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty),
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            rest: Duration::from_secs(60),
+            ..quick_persistent()
+        }),
+    )
+    .with_cancel_flag(cancel.clone());
+
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+    });
+    let started = Instant::now();
+    let err = reader.read_range(1984, 32).unwrap_err();
+    canceller.join().unwrap();
+    assert!(matches!(
+        err,
+        RecoveryError::Transport {
+            error: TransportError::Cancelled,
+            ..
+        }
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        reader.transport().speed_history.last(),
+        Some(&SpeedPreset::Max)
+    );
+}
+
+#[test]
+fn an_unaligned_read_can_recover_after_moving_away_before_probing_each_sector() {
+    let (mut faulty, truth, _) = populated_mock(1200);
+    let (clean, _, _) = populated_mock(1200);
+    // As in a read starting 28 sectors before the affected cluster.
+    for lba in 96..100 {
+        faulty.inject_fault(TransportFault::MediumError {
+            lba,
+            sense: (3, 0x11, 5),
+        });
+    }
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty)
+            .with_clean_backup(clean)
+            .with_heal_after_read_at(1000),
+        NoopIntegrityVerifier,
+        persistent_config(quick_persistent()),
+    )
+    .with_disc_sectors(1200);
+    let out = reader.read_range(68, 32).unwrap();
+    assert_eq!(
+        out.data,
+        truth[68 * OPTICAL_SECTOR_BYTES..100 * OPTICAL_SECTOR_BYTES]
+    );
+    assert!(
+        reader.transport().single_read_lbas.is_empty(),
+        "the displacement read succeeds without single-sector retries"
+    );
+    assert_eq!(reader.transport().multi_read_lbas.last(), Some(&68));
+}
+
+#[test]
+fn a_block_retry_preserves_the_neighbours_that_already_read_correctly() {
+    let (mut faulty, truth, _) = populated_mock(1200);
+    let (mut later, _, _) = populated_mock(1200);
+    for lba in 96..100 {
+        faulty.inject_fault(TransportFault::MediumError {
+            lba,
+            sense: (3, 0x11, 5),
+        });
+    }
+    // The second copy of sector 101 differs from the one already accepted.
+    later.write_sector(101, [0x55; OPTICAL_SECTOR_BYTES]);
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty)
+            .with_clean_backup(later)
+            .with_heal_on_fua(),
+        NoopIntegrityVerifier,
+        persistent_config(quick_persistent()),
+    )
+    .with_disc_sectors(1200);
+    let out = reader.read_range(96, 32).unwrap();
+    assert_eq!(
+        out.data,
+        truth[96 * OPTICAL_SECTOR_BYTES..128 * OPTICAL_SECTOR_BYTES]
+    );
+    assert_eq!(reader.transport().single_read_lbas.len(), 32);
+    assert_eq!(out.stats.recovered_sectors, 4);
+}
+
+#[test]
+fn a_whole_bad_cluster_does_not_repeat_the_sector_sweep_on_both_short_passes() {
+    let (mut faulty, _, _) = populated_mock(1200);
+    for lba in 96..128 {
+        faulty.inject_fault(TransportFault::MediumError {
+            lba,
+            sense: (3, 0x11, 5),
+        });
+    }
+    let mut reader = RecoveringReader::new(
+        MockTransportAdapter::new(faulty),
+        NoopIntegrityVerifier,
+        persistent_config(PersistentRetry {
+            max_passes: 3,
+            ..quick_persistent()
+        }),
+    )
+    .with_disc_sectors(1200);
+    let stats = unrecoverable_stats(reader.read_range(96, 32).unwrap_err(), 96);
+    assert_eq!(reader.transport().single_read_lbas.len(), 32);
+    assert_eq!(stats.unrecoverable_sectors, 32);
+    assert_eq!(stats.retry_passes, 3);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Media-change (06/28/00), bus/device resets (06/29/00..=04),
+//     no-medium (02/3A/*) fail-fast, and transient-busy reopen retry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn media_change_and_bus_reset_trigger_stage4_identity_gate_with_zero_bisection() {
+    // Regression: 06/28/00 (media may have changed) and 06/29/01..=04 (power-on/bus/device
+    // resets) must trigger Stage 4 reset_handle + verify_identity instead of Stage 2 bisection
+    // (which would clear the one-shot UA and splice sectors from a swapped disc).
+    for sense in [
+        SenseCode::new(0x06, 0x28, 0x00),
+        SenseCode::new(0x06, 0x29, 0x00),
+        SenseCode::new(0x06, 0x29, 0x01),
+        SenseCode::new(0x06, 0x29, 0x02),
+        SenseCode::new(0x06, 0x29, 0x03),
+        SenseCode::new(0x06, 0x29, 0x04),
+    ] {
+        assert!(sense.is_unit_attention_reset());
+        assert!(TransportError::Sense(sense).is_session_reset());
+    }
+    assert!(!SenseCode::new(0x06, 0x29, 0x05).is_unit_attention_reset());
+
+    for (key, asc, ascq) in [(0x06, 0x28, 0x00), (0x06, 0x29, 0x02)] {
+        let (mut faulty, _, _) = populated_mock(64);
+        faulty.inject_fault(TransportFault::MediumError {
+            lba: 0,
+            sense: (key, asc, ascq),
+        });
+        let mut reader = RecoveringReader::new(
+            MockTransportAdapter::new(faulty).with_identity_ok(false),
+            NoopIntegrityVerifier,
+            RecoveryConfig::default(),
+        );
+        let err = reader
+            .read_range(0, 64)
+            .expect_err("media-change / bus-reset with changed identity must fail closed");
+        match err {
+            RecoveryError::Transport { error, stats } => {
+                assert_eq!(error, TransportError::IdentityChanged);
+                assert_eq!(stats.resets_performed, 1);
+                assert_eq!(stats.identity_verifications, 1);
+                assert_eq!(stats.ecc_bisection_reads, 0);
+                assert_eq!(stats.single_sector_reads, 0);
+                assert_eq!(stats.retry_attempts, 0);
+            }
+            other => panic!("expected Transport(IdentityChanged), got {other:?}"),
+        }
+        assert_eq!(reader.transport().reset_calls, 1);
+        assert_eq!(reader.transport().identity_checks, 1);
+        assert_eq!(reader.transport().faulty.total_reads(), 1);
+    }
+}
+
+#[test]
+fn no_medium_sense_fails_fast_with_zero_stage2_or_stage3_retries() {
+    // Regression: 02/3A/* (Medium Not Present) must fail fast without bisecting or retrying.
+    for ascq in [0x00u8, 0x01, 0x02] {
+        let expected = SenseCode::new(0x02, 0x3A, ascq);
+        assert!(expected.is_no_medium());
+        assert!(TransportError::Sense(expected).is_no_medium());
+
+        let (mut faulty, _, _) = populated_mock(64);
+        faulty.inject_fault(TransportFault::MediumError {
+            lba: 0,
+            sense: (0x02, 0x3A, ascq),
+        });
+        let mut reader = RecoveringReader::new(
+            MockTransportAdapter::new(faulty),
+            NoopIntegrityVerifier,
+            RecoveryConfig::default(),
+        );
+        let err = reader
+            .read_range(0, 64)
+            .expect_err("no-medium sense must fail fast");
+        match err {
+            RecoveryError::Transport { error, stats } => {
+                assert_eq!(error, TransportError::Sense(expected));
+                assert_eq!(stats.ecc_bisection_reads, 0);
+                assert_eq!(stats.single_sector_reads, 0);
+                assert_eq!(stats.retry_attempts, 0);
+                assert_eq!(stats.retry_passes, 0);
+                assert_eq!(stats.fua_reads, 0);
+                assert_eq!(stats.resets_performed, 0);
+            }
+            other => panic!("expected Transport(Sense(02/3A/{ascq:02X})), got {other:?}"),
+        }
+        assert_eq!(reader.transport().reset_calls, 0);
+        assert_eq!(reader.transport().faulty.total_reads(), 1);
+    }
+}
+
+#[test]
+fn reopen_verified_retries_transient_busy_honors_cancel_and_bounds_failures() {
+    // Subtest A: Two transient WouldBlock/busy errors during reset_handle recover cleanly.
+    let (mut mock, truth, _) = populated_mock(64);
+    mock.inject_fault(TransportFault::UnitAttentionReset { after_reads: 0 });
+    let mut adapter = MockTransportAdapter::new(mock);
+    adapter
+        .reset_error_queue
+        .push_back(TransportError::from_io_error(&io::Error::from(
+            io::ErrorKind::WouldBlock,
+        )));
+    adapter
+        .reset_error_queue
+        .push_back(TransportError::Io("operation would block".to_owned()));
+
+    let mut reader =
+        RecoveringReader::new(adapter, NoopIntegrityVerifier, RecoveryConfig::default());
+    let out = reader
+        .read_range(0, 64)
+        .expect("transient busy reopen must succeed after bounded retry");
+    assert_eq!(out.data, truth);
+    assert_eq!(reader.transport().reset_calls, 3);
+    assert_eq!(reader.transport().identity_checks, 1);
+
+    // Subtest B: Persistent transient busy exhausts bounded retries and latches session_failure.
+    let (mut stuck_mock, _, _) = populated_mock(64);
+    stuck_mock.inject_fault(TransportFault::UnitAttentionReset { after_reads: 0 });
+    let mut stuck_adapter = MockTransportAdapter::new(stuck_mock);
+    stuck_adapter.reset_error = Some(TransportError::TransientBusy(
+        "macOS DiskArbitration settling".to_owned(),
+    ));
+    let mut stuck_reader = RecoveringReader::new(
+        stuck_adapter,
+        NoopIntegrityVerifier,
+        RecoveryConfig::default(),
+    );
+    let err = stuck_reader
+        .read_range(0, 64)
+        .expect_err("persistent transient busy must fail closed after bounded retries");
+    assert!(matches!(
+        err,
+        RecoveryError::Transport {
+            error: TransportError::TransientBusy(_),
+            ..
+        }
+    ));
+    let calls_after_exhaust = stuck_reader.transport().reset_calls;
+    assert!(
+        calls_after_exhaust > 1,
+        "transient busy reopen must retry before failing"
+    );
+    assert_eq!(stuck_reader.transport().identity_checks, 0);
+    // Subsequent range must fail immediately with latched session_failure and no extra resets.
+    assert!(stuck_reader.read_range(0, 32).is_err());
+    assert_eq!(stuck_reader.transport().reset_calls, calls_after_exhaust);
+
+    // Subtest C: Cancellation stops transient-busy reopen retries immediately.
+    let (mut cancel_mock, _, _) = populated_mock(64);
+    cancel_mock.inject_fault(TransportFault::UnitAttentionReset { after_reads: 0 });
+    let mut cancel_adapter = MockTransportAdapter::new(cancel_mock);
+    cancel_adapter.reset_error = Some(TransportError::TransientBusy("busy".to_owned()));
+    let cancel = CancelFlag::new();
+    let cancel_trigger = cancel.clone();
+    let mut cancel_reader = RecoveringReader::new(
+        cancel_adapter,
+        NoopIntegrityVerifier,
+        RecoveryConfig::default(),
+    )
+    .with_cancel_flag(cancel);
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        cancel_trigger.cancel();
+    });
+    let cancel_err = cancel_reader.read_range(0, 64).unwrap_err();
+    canceller.join().unwrap();
+    assert!(matches!(
+        cancel_err,
+        RecoveryError::Transport {
+            error: TransportError::Cancelled,
+            ..
+        }
+    ));
+    assert!(
+        cancel_reader.transport().reset_calls < calls_after_exhaust,
+        "cancellation must stop reopen busy retries before exhausting all retries"
+    );
 }

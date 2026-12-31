@@ -59,7 +59,7 @@ Options
 Next
   uvrip scan --device /dev/sr0
 
-  On Windows, use a drive letter such as F: in place of /dev/sr0.
+  Use a drive letter such as F: on Windows or /dev/disk4 on macOS.
 ",
     ),
     (
@@ -105,6 +105,18 @@ Tracks
   --subtitle-pids <ids>  Keep only these subtitle PIDs, e.g. 4608
 
   Explicit PIDs from scan override the matching track mode.
+
+Optical reads
+  --read-profile <spec>  Use standard, compact or a JSON profile file
+  --read-command <name>  Choose read10 or read12
+  --read-chunk-sectors <n>
+                         Read 1 to 256 sectors per command
+
+  Standard uses read12 with 32 sectors, compact uses read10 with 16.
+  Use a profile or set the command and chunk size separately.
+  Without these flags, UVRIP uses UVRIP_READ_PROFILE if set.
+  By default, UVRIP reads mounted discs through the filesystem.
+  On macOS, direct reads can unmount the optical disc.
 
 Options
   --keydb <path>         Use your local KEYDB.cfg for protected media
@@ -172,6 +184,7 @@ Example
 
   Pioneer discovery may temporarily map a firmware sample. No runtime
   is uploaded, and this check does not test whether a disc is readable.
+  On macOS, this check can unmount the optical disc.
 ",
     ),
     (
@@ -190,6 +203,8 @@ Options
 
 Example
   uvrip init-drive --device /dev/sr0 --prepare-read
+
+  On macOS, initialization can unmount the optical disc.
 ",
     ),
     (
@@ -208,6 +223,7 @@ Options
 Example
   uvrip capture-drive --device /dev/sr0 --output drive-report.json
 
+  On macOS, fingerprinting can unmount the optical disc.
   The report stays local. Review it before sharing.
 ",
     ),

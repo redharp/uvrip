@@ -13,7 +13,10 @@ pub const WINDOWS_PAGE_BYTES: usize = 4096;
 /// Default maximum transfer cap for Windows and Linux bulk optical reads (256 KiB).
 pub const DEFAULT_TRANSFER_CAP_BYTES: usize = 256 * 1024;
 
-/// Minimum clamped transfer size for macOS `SCSITask` reads (64 KiB).
+/// Historical minimum reference transfer size for macOS `SCSITask` reads (64 KiB).
+///
+/// [`clamp_macos_transfer`] clamps downward only so controllers reporting a smaller
+/// hardware limit (e.g. 32 KiB) are never overrun.
 pub const MACOS_MIN_TRANSFER_BYTES: usize = 64 * 1024;
 
 /// Maximum clamped transfer size for macOS `SCSITask` reads (512 KiB).
@@ -40,11 +43,20 @@ SUBSYSTEM==\"scsi_generic\", KERNEL==\"sg[0-9]*\", ATTRS{type}==\"5\", TAG+=\"ua
 /// macOS `DiskArbitration` `kDAReturnBusy`.
 pub const DA_RETURN_BUSY: u32 = 0xF8DA_0002;
 
+/// macOS `DiskArbitration` `kDAReturnExclusiveAccess`.
+pub const DA_RETURN_EXCLUSIVE_ACCESS: u32 = 0xF8DA_0004;
+
+/// macOS `DiskArbitration` `kDAReturnNotPermitted`.
+pub const DA_RETURN_NOT_PERMITTED: u32 = 0xF8DA_0008;
+
 /// macOS `DiskArbitration` `kDAReturnNotPrivileged`.
 pub const DA_RETURN_NOT_PRIVILEGED: u32 = 0xF8DA_0009;
 
 /// macOS `IOKit` `kIOReturnExclusiveAccess` transient busy code.
 pub const IO_RETURN_EXCLUSIVE_ACCESS: u32 = 0xE000_02C5;
+
+/// macOS `IOKit` `kIOReturnBusy` transient busy code.
+pub const IO_RETURN_BUSY: u32 = 0xE000_02D5;
 
 /// Default timeout for `DADiskUnmount` (10 seconds).
 pub const MACOS_UNMOUNT_TIMEOUT_MS: u64 = 10_000;
@@ -53,7 +65,7 @@ pub const MACOS_UNMOUNT_TIMEOUT_MS: u64 = 10_000;
 pub const MACOS_EXCLUSIVE_RETRY_BACKOFF_MS: u64 = 150;
 
 /// Maximum retry count after the initial `ObtainExclusiveAccess` attempt.
-pub const MACOS_EXCLUSIVE_MAX_RETRIES: u8 = 2;
+pub const MACOS_EXCLUSIVE_MAX_RETRIES: u8 = 6;
 
 /// Errors returned while parsing or validating OS transport limits.
 #[derive(Debug, Error, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,8 +138,10 @@ pub const fn clamp_windows_transfer(
 }
 
 /// Clamps a macOS `SCSITask` transfer size using the multi-segment formula:
-/// `min(max_byte_count_read, max_seg_count_read * min(page_size, max_seg_byte_count_read))`,
-/// clamped to `[64 KiB, 512 KiB]` and rounded down to 2048-byte sector multiples.
+/// `min(MACOS_MAX_TRANSFER_BYTES, max_byte_count_read, max_seg_count_read.saturating_sub(1) * min(page_size, max_seg_byte_count_read))`,
+/// reserving one scatter-gather segment for unaligned heap buffers, clamping
+/// downward only (never overrunning a smaller controller limit), and rounding
+/// down to 2048-byte sector multiples.
 #[must_use]
 pub const fn clamp_macos_transfer(
     max_byte_count_read: usize,
@@ -136,15 +150,11 @@ pub const fn clamp_macos_transfer(
     page_size: usize,
 ) -> usize {
     let per_segment = min_usize(page_size, max_seg_byte_count_read);
-    let segment_budget = max_seg_count_read.saturating_mul(per_segment);
+    let segment_budget = max_seg_count_read
+        .saturating_sub(1)
+        .saturating_mul(per_segment);
     let raw = min_usize(max_byte_count_read, segment_budget);
-    let bounded = if raw < MACOS_MIN_TRANSFER_BYTES {
-        MACOS_MIN_TRANSFER_BYTES
-    } else if raw > MACOS_MAX_TRANSFER_BYTES {
-        MACOS_MAX_TRANSFER_BYTES
-    } else {
-        raw
-    };
+    let bounded = min_usize(raw, MACOS_MAX_TRANSFER_BYTES);
     round_down_to_sector(bounded)
 }
 
@@ -154,6 +164,23 @@ pub const fn clamp_macos_transfer(
 pub const fn clamp_linux_transfer(max_hw_sectors_kb: usize, cap_bytes: usize) -> usize {
     let hw_bytes = max_hw_sectors_kb.saturating_mul(1024);
     round_down_to_sector(min_usize(cap_bytes, hw_bytes))
+}
+
+/// Clamps a Linux block/SG optical transfer size against sysfs
+/// `queue/max_hw_sectors_kb`, `queue/max_segments` (reserving one scatter-gather
+/// segment for unaligned host buffers), host `page_size`, and `cap_bytes`,
+/// rounding down to 2048-byte sectors.
+#[must_use]
+pub const fn clamp_linux_transfer_with_segments(
+    max_hw_sectors_kb: usize,
+    max_segments: usize,
+    page_size: usize,
+    cap_bytes: usize,
+) -> usize {
+    let hw_bytes = max_hw_sectors_kb.saturating_mul(1024);
+    let segment_budget = max_segments.saturating_sub(1).saturating_mul(page_size);
+    let raw = min_usize(cap_bytes, min_usize(hw_bytes, segment_budget));
+    round_down_to_sector(raw)
 }
 
 /// Parses Linux `/sys/block/sr*/queue/max_hw_sectors_kb` text.
@@ -233,6 +260,22 @@ impl AdapterLimits {
         Self::from_clamped_bytes(clamped, WINDOWS_PAGE_BYTES)
     }
 
+    /// Builds Linux [`AdapterLimits`] using [`clamp_linux_transfer_with_segments`].
+    pub fn for_linux_with_segments(
+        max_hw_sectors_kb: usize,
+        max_segments: usize,
+        page_size: usize,
+        cap_bytes: usize,
+    ) -> Result<Self, LimitsError> {
+        let clamped = clamp_linux_transfer_with_segments(
+            max_hw_sectors_kb,
+            max_segments,
+            page_size,
+            cap_bytes,
+        );
+        Self::from_clamped_bytes(clamped, page_size.max(WINDOWS_PAGE_BYTES))
+    }
+
     /// Parses Linux sysfs `max_hw_sectors_kb` and builds [`AdapterLimits`].
     pub fn for_linux_sysfs(raw_sysfs: &str, cap_bytes: usize) -> Result<Self, LimitsError> {
         let kb = parse_max_hw_sectors_kb(raw_sysfs)?;
@@ -245,10 +288,23 @@ impl AdapterLimits {
 pub enum DaUnmountOutcome {
     /// Whole disc unmounted cleanly.
     Unmounted,
-    /// Volume is busy (`kDAReturnBusy`); must surface cleanly without force-unmount.
+    /// Volume is busy (`kDAReturnBusy` / `kDAReturnExclusiveAccess`); must surface
+    /// cleanly without force-unmount.
     Busy,
     /// Other `DiskArbitration` status code.
     Failed(u32),
+}
+
+impl DaUnmountOutcome {
+    /// Classifies a raw macOS `DAReturn` unmount status code.
+    #[must_use]
+    pub const fn from_status(status: u32) -> Self {
+        match status {
+            0 => Self::Unmounted,
+            DA_RETURN_BUSY | DA_RETURN_EXCLUSIVE_ACCESS => Self::Busy,
+            code => Self::Failed(code),
+        }
+    }
 }
 
 /// Outcome reported by best-effort macOS `DADiskClaim`.
@@ -256,13 +312,28 @@ pub enum DaUnmountOutcome {
 pub enum DaClaimOutcome {
     /// Disc claimed until exclusive `SCSITask` access is established.
     Claimed,
-    /// Standard console user received `kDAReturnNotPrivileged` (`0xF8DA_0009`);
-    /// continue immediately to `ObtainExclusiveAccess`.
+    /// Standard console user received `kDAReturnNotPrivileged` (`0xF8DA_0009`) or
+    /// `kDAReturnNotPermitted` (`0xF8DA_0008`); continue immediately to
+    /// `ObtainExclusiveAccess`.
     NotPrivileged,
-    /// Another process holds a `DiskArbitration` claim (`kDAReturnBusy`).
+    /// Another process holds a `DiskArbitration` claim (`kDAReturnBusy` or
+    /// `kDAReturnExclusiveAccess`).
     Busy,
     /// Unexpected `DiskArbitration` failure status.
     Failed(u32),
+}
+
+impl DaClaimOutcome {
+    /// Classifies a raw macOS `DAReturn` claim status code.
+    #[must_use]
+    pub const fn from_status(status: u32) -> Self {
+        match status {
+            0 => Self::Claimed,
+            DA_RETURN_BUSY | DA_RETURN_EXCLUSIVE_ACCESS => Self::Busy,
+            DA_RETURN_NOT_PRIVILEGED | DA_RETURN_NOT_PERMITTED => Self::NotPrivileged,
+            code => Self::Failed(code),
+        }
+    }
 }
 
 /// Outcome reported by macOS `SCSITaskDeviceInterface::ObtainExclusiveAccess`.
@@ -270,10 +341,23 @@ pub enum DaClaimOutcome {
 pub enum ExclusiveAccessOutcome {
     /// Exclusive `SCSITask` access acquired; in-kernel logical unit drivers quiesced.
     Acquired,
-    /// Transient `kIOReturnExclusiveAccess` (`0xE000_02C5`); eligible for bounded retry.
+    /// Transient `kIOReturnExclusiveAccess` (`0xE000_02C5`) or `kIOReturnBusy`
+    /// (`0xE000_02D5`); eligible for bounded retry.
     BusyTransient,
     /// Non-retryable `IOKit` status code.
     Failed(u32),
+}
+
+impl ExclusiveAccessOutcome {
+    /// Classifies a raw macOS `IOReturn` status code from `ObtainExclusiveAccess`.
+    #[must_use]
+    pub const fn from_status(status: u32) -> Self {
+        match status {
+            0 => Self::Acquired,
+            IO_RETURN_EXCLUSIVE_ACCESS | IO_RETURN_BUSY => Self::BusyTransient,
+            code => Self::Failed(code),
+        }
+    }
 }
 
 /// Terminal error from [`MacOsAcquirePlan`].
@@ -322,7 +406,7 @@ pub enum MacOsAcquireStep {
 }
 
 /// Deterministic macOS `DiskArbitration` unmount -> best-effort claim ->
-/// `ObtainExclusiveAccess` (2x retry) state machine.
+/// `ObtainExclusiveAccess` (6x retry) state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacOsAcquirePlan {
     step: MacOsAcquireStep,
@@ -398,7 +482,8 @@ impl MacOsAcquirePlan {
                 self.step = MacOsAcquireStep::ClaimBestEffort;
                 Ok(self.step)
             }
-            DaUnmountOutcome::Busy => {
+            DaUnmountOutcome::Busy
+            | DaUnmountOutcome::Failed(DA_RETURN_BUSY | DA_RETURN_EXCLUSIVE_ACCESS) => {
                 let err = MacOsAcquireError::UnmountBusy;
                 self.step = MacOsAcquireStep::Failed(err);
                 Err(err)
@@ -413,8 +498,9 @@ impl MacOsAcquirePlan {
 
     /// Advances the state machine with the outcome of best-effort `DADiskClaim`.
     ///
-    /// [`DaClaimOutcome::NotPrivileged`] is intentionally treated as non-fatal
-    /// and transitions straight to `ObtainExclusiveAccess`.
+    /// [`DaClaimOutcome::NotPrivileged`] (including `kDAReturnNotPrivileged` and
+    /// `kDAReturnNotPermitted`) is intentionally treated as non-fatal and
+    /// transitions straight to `ObtainExclusiveAccess`.
     pub fn on_claim(
         &mut self,
         outcome: DaClaimOutcome,
@@ -432,7 +518,8 @@ impl MacOsAcquirePlan {
                 };
                 Ok(self.step)
             }
-            DaClaimOutcome::NotPrivileged => {
+            DaClaimOutcome::NotPrivileged
+            | DaClaimOutcome::Failed(DA_RETURN_NOT_PRIVILEGED | DA_RETURN_NOT_PERMITTED) => {
                 self.claimed = false;
                 self.claim_skipped_not_privileged = true;
                 self.step = MacOsAcquireStep::ObtainExclusiveAccess {
@@ -441,7 +528,8 @@ impl MacOsAcquirePlan {
                 };
                 Ok(self.step)
             }
-            DaClaimOutcome::Busy => {
+            DaClaimOutcome::Busy
+            | DaClaimOutcome::Failed(DA_RETURN_BUSY | DA_RETURN_EXCLUSIVE_ACCESS) => {
                 let err = MacOsAcquireError::ClaimBusy;
                 self.step = MacOsAcquireStep::Failed(err);
                 Err(err)
@@ -474,7 +562,8 @@ impl MacOsAcquirePlan {
                 };
                 Ok(self.step)
             }
-            ExclusiveAccessOutcome::BusyTransient => {
+            ExclusiveAccessOutcome::BusyTransient
+            | ExclusiveAccessOutcome::Failed(IO_RETURN_EXCLUSIVE_ACCESS | IO_RETURN_BUSY) => {
                 if self.exclusive_retries_remaining > 0 {
                     self.exclusive_retries_remaining -= 1;
                     self.step = MacOsAcquireStep::ObtainExclusiveAccess {

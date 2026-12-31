@@ -564,7 +564,29 @@ struct ActiveJobEntry {
 struct CoordinatorState {
     max_concurrent_rips: usize,
     next_job_id: u64,
+    pending_acquisitions: usize,
     active_jobs: HashMap<u64, ActiveJobEntry>,
+}
+
+struct PendingSlotGuard {
+    state: Arc<Mutex<CoordinatorState>>,
+    active: bool,
+}
+
+impl PendingSlotGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingSlotGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending_acquisitions = state.pending_acquisitions.saturating_sub(1);
+            self.active = false;
+        }
+    }
 }
 
 /// Coordinates multi-drive ripping with per-drive mutual-exclusion leases,
@@ -602,6 +624,7 @@ impl RipCoordinator {
             state: Arc::new(Mutex::new(CoordinatorState {
                 max_concurrent_rips,
                 next_job_id: 1,
+                pending_acquisitions: 0,
                 active_jobs: HashMap::new(),
             })),
         }
@@ -708,15 +731,33 @@ impl RipCoordinator {
     ) -> Result<RipJobGuard, CoordinatorError> {
         let lease_guard = self.leases.acquire(drive, LeaseKind::ExclusiveRip)?;
 
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.active_jobs.len() >= state.max_concurrent_rips {
-            return Err(CoordinatorError::ConcurrencyLimitReached {
-                max_concurrent_rips: state.max_concurrent_rips,
-            });
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state
+                .active_jobs
+                .len()
+                .saturating_add(state.pending_acquisitions)
+                >= state.max_concurrent_rips
+            {
+                return Err(CoordinatorError::ConcurrencyLimitReached {
+                    max_concurrent_rips: state.max_concurrent_rips,
+                });
+            }
+            state.pending_acquisitions = state.pending_acquisitions.saturating_add(1);
         }
+        let mut pending_slot = PendingSlotGuard {
+            state: Arc::clone(&self.state),
+            active: true,
+        };
 
+        // Release `self.state` before running potentially blocking cross-process
+        // `SpaceLedger::reserve_volumes` so `is_any_rip_active()` and
+        // `request_cancel_all()` never deadlock behind a peer's `MountLock`.
         let space_guard = reserve_space()?;
 
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        pending_slot.disarm();
+        state.pending_acquisitions = state.pending_acquisitions.saturating_sub(1);
         let job_id = state.next_job_id;
         state.next_job_id = state.next_job_id.saturating_add(1);
         let cancel_flag = CancelFlag::new();
@@ -1159,5 +1200,149 @@ mod tests {
             .expect("ledger io")
             .expect("space freed after peer drops");
         drop(guard_b);
+    }
+
+    #[test]
+    fn coordinator_activity_and_cancel_do_not_block_during_space_reservation() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let leases = DriveLeaseRegistry::new();
+        let coordinator =
+            RipCoordinator::with_config(leases, 2, StorageReservationTracker::with_headroom(0));
+
+        // Start one active job first so we can verify `is_any_rip_active()` and
+        // `request_cancel_all()` both run unimpeded while job 2 waits on space reservation.
+        let job1 = coordinator
+            .acquire_rip_job(
+                DriveKey::GenericPath("/dev/sr0".to_owned()),
+                "vol-1",
+                1024,
+                8192,
+            )
+            .expect("job 1");
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let coord_worker = coordinator.clone();
+        let handle = thread::spawn(move || {
+            coord_worker.acquire_rip_job_with(
+                DriveKey::GenericPath("/dev/sr1".to_owned()),
+                move || {
+                    entered_tx.send(()).expect("signal entered");
+                    release_rx.recv().expect("wait release");
+                    Ok(RipSpaceReservation::InProcess(Vec::new()))
+                },
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered reserve_space");
+
+        // Must not deadlock on `self.state` while worker is blocked in `reserve_space`.
+        assert!(coordinator.is_any_rip_active());
+        assert_eq!(coordinator.active_rip_count(), 1);
+        assert_eq!(coordinator.request_cancel_all(), 1);
+        assert!(job1.is_cancelled());
+
+        // Pending acquisition still counts against max_concurrent_rips=2 so a 3rd job fails fast.
+        assert_eq!(
+            coordinator
+                .acquire_rip_job(
+                    DriveKey::GenericPath("/dev/sr2".to_owned()),
+                    "vol-1",
+                    1024,
+                    8192,
+                )
+                .unwrap_err(),
+            CoordinatorError::ConcurrencyLimitReached {
+                max_concurrent_rips: 2,
+            }
+        );
+
+        release_tx.send(()).expect("release worker");
+        let job2 = handle.join().expect("join worker").expect("job 2 acquired");
+        assert_eq!(coordinator.active_rip_count(), 2);
+        drop(job2);
+        drop(job1);
+        assert!(!coordinator.is_any_rip_active());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coordinator_queries_do_not_deadlock_while_peer_holds_mount_lock() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let ledger_dir = TempDir::new("mount-lock-order");
+        let ledger = SpaceLedger::in_dir(ledger_dir.path());
+        let mount_key = "contended-vol";
+        let lock_path = ledger_dir.path().join(format!(
+            "uvrip-lock-{}.lock",
+            crate::ledger::mount_hash(mount_key)
+        ));
+        let peer_lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open peer mount lock");
+        crate::platform::flock_exclusive_blocking(&peer_lock_file).expect("hold peer mount lock");
+
+        let leases = DriveLeaseRegistry::new();
+        let coordinator =
+            RipCoordinator::with_config(leases, 2, StorageReservationTracker::with_headroom(0));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let coord_worker = coordinator.clone();
+        let ledger_worker = ledger.clone();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).expect("notify start");
+            coord_worker.acquire_rip_job_with_ledger(
+                DriveKey::GenericPath("/dev/sr0".to_owned()),
+                &ledger_worker,
+                &[VolumeReservationRequest {
+                    mount_key: mount_key.to_owned(),
+                    required_bytes: 1024,
+                    available_bytes: 8192,
+                    partial_path: None,
+                }],
+            )
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+        // Give the worker a moment to enter blocking `flock` inside `reserve_volumes`.
+        thread::sleep(Duration::from_millis(50));
+
+        // While the worker is blocked on the peer's `MountLock`, coordinator queries and
+        // global cancellation must return immediately rather than blocking on `self.state`.
+        let (done_tx, done_rx) = mpsc::channel();
+        let coord_probe = coordinator.clone();
+        let probe = thread::spawn(move || {
+            let active = coord_probe.is_any_rip_active();
+            let cancelled = coord_probe.request_cancel_all();
+            done_tx.send((active, cancelled)).expect("send probe");
+        });
+        let (active, cancelled) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coordinator queries must not block behind MountLock");
+        probe.join().expect("join probe");
+        assert!(!active);
+        assert_eq!(cancelled, 0);
+
+        // Release peer lock -> worker finishes cleanly.
+        drop(peer_lock_file);
+        let job = worker
+            .join()
+            .expect("join worker")
+            .expect("worker acquires rip job after MountLock release");
+        assert!(coordinator.is_any_rip_active());
+        drop(job);
     }
 }
