@@ -453,7 +453,7 @@ fn run_udf_check_keys(
     cancel: &CancelToken,
 ) -> Result<(), EngineError> {
     #[cfg(target_os = "linux")]
-    if crate::local_backend::is_linux_sg_device_path(resolved) {
+    if crate::local_backend::is_linux_optical_device_path(resolved) {
         let device_str = options.device.to_string_lossy();
         let catalog =
             crate::local_backend::open_scsi_udf_catalog_for_scan(device_str.trim(), Some(cancel))?;

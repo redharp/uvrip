@@ -1,0 +1,5 @@
+# Link the Windows MSVC C runtime statically so standalone and host-managed
+# uvrip.exe builds do not depend on a Visual C++ Redistributable install.
+# Unix targets keep their normal runtime linkage.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

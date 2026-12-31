@@ -22,6 +22,7 @@
   <a href="#choose-your-tracks">Tracks</a> ·
   <a href="#use-it-in-a-script">Scripts</a> ·
   <a href="#talk-to-the-drive">Drives</a> ·
+  <a href="#use-uvrip-with-trevbot">trev.bot</a> ·
   <a href="engine/README.md">Engine guide</a>
 </p>
 
@@ -155,6 +156,10 @@ uvrip capture-drive --device /dev/sr0 --output drive-report.json
 ```
 
 Read profiles, recovery and per-platform details live in [optical drives](engine/README.md#optical-drives). To ask for a new drive, [attach a report](engine/README.md#report-an-unknown-drive) to an issue after reading it yourself.
+
+## Use UVRIP with trev.bot
+
+UVRIP is a standalone MIT-licensed CLI, and it can also run as an optional desktop extension inside [trev.bot](https://trev.bot/extensions) on Windows, macOS (Apple Silicon and Intel), and Linux. Signed releases publish a unified `uvrip.json` manifest alongside the four platform archives so trev.bot can fetch or manually import the official binary and verify its Ed25519 signature and SHA-256 digests before running it. See the [trev.bot extension guide](docs/trevbot-extension.md) for automatic install, offline import, and Schema v2 verification details.
 
 <details>
 <summary><strong>Storage, logs and troubleshooting</strong></summary>

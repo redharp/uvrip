@@ -2514,7 +2514,7 @@ impl EngineBackend for LocalBdmvBackend {
             return scan_bound_source(&catalog, cancel, on_progress);
         }
         #[cfg(target_os = "linux")]
-        if is_linux_sg_device_path(&path) {
+        if is_linux_optical_device_path(&path) {
             let catalog = open_scsi_udf_catalog_for_scan(device.trim(), Some(cancel))?;
             return scan_bound_source(&catalog, cancel, on_progress);
         }
@@ -2628,7 +2628,7 @@ impl EngineBackend for LocalBdmvBackend {
             });
         }
         #[cfg(target_os = "linux")]
-        if is_linux_sg_device_path(&path) {
+        if is_linux_optical_device_path(&path) {
             let catalog = open_scsi_udf_catalog_for_scan(device.trim(), None)?;
             return compatibility_for_udf_catalog(&catalog);
         }
@@ -3444,7 +3444,7 @@ fn is_linux_sg_node(path: &Path) -> bool {
         .is_some_and(|name| parse_linux_sg_index(name).is_some())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) fn is_linux_sg_device_path(path: &Path) -> bool {
     is_linux_sg_node(path)
         || (path.starts_with("/dev/")
@@ -3454,6 +3454,19 @@ pub(crate) fn is_linux_sg_device_path(path: &Path) -> bool {
 #[cfg(any(target_os = "linux", test))]
 fn is_linux_optical_device_node(path: &Path) -> bool {
     is_linux_sr_device_path(path) || is_linux_sg_node(path)
+}
+
+/// Returns `true` when `path` is a direct Linux optical device node (`/dev/srN`
+/// or `/dev/sgN`) or a `/dev/` symlink resolving to one.
+///
+/// Unmounted `/dev/srN` nodes must use SCSI optical transport rather than
+/// `FileSectorReader` (`O_NONBLOCK`), because Linux `sr` skips spin-up waits
+/// and reports a dummy `0x1fffff` (524,287-sector) capacity under `O_NONBLOCK`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_linux_optical_device_path(path: &Path) -> bool {
+    is_linux_optical_device_node(path)
+        || (path.starts_with("/dev/")
+            && fs::canonicalize(path).is_ok_and(|target| is_linux_optical_device_node(&target)))
 }
 
 #[cfg(any(target_os = "linux", test))]

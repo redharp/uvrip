@@ -211,51 +211,63 @@ where
             let verified = verify_fd(&fd)?;
             Ok((fd, verified))
         }
-        // Pioneer discovery sends 0x3c/0x3b, which Linux sr/sg rejects with
-        // EPERM on O_RDONLY descriptors. Read-only optical media returns EROFS
-        // for O_RDWR on /dev/sr*, so fall back to its paired /dev/sgM node.
+        // Linux block-layer `blk_verify_command()` rejects `0x3b` WRITE BUFFER
+        // (used by LG Upload and Pioneer Trigger/discovery) and vendor opcodes
+        // on `/dev/sr*` with EPERM without CAP_SYS_RAWIO even when `/dev/sr*`
+        // opens O_RDWR (and `O_NONBLOCK` suppresses EROFS on pressed media).
+        // Prefer the paired `/dev/sgM` char node first, falling back to `/dev/srN`
+        // only when no usable paired `sg` node exists (e.g. root without `sg`).
         AccessMode::Fingerprint | AccessMode::Discovery | AccessMode::ReadWrite => {
-            match open_fd(normalized, libc::O_RDWR) {
-                Ok(fd) => {
-                    let verified = verify_fd(&fd)?;
-                    Ok((fd, verified))
+            if is_direct_linux_sr_node(normalized) {
+                let ro_fd = open_fd(normalized, libc::O_RDONLY)?;
+                let block_info = verify_fd(&ro_fd)?;
+                if block_info.kind != DeviceKind::Block {
+                    return Err(not_optical());
                 }
-                Err(erofs)
-                    if erofs.raw_os_error() == Some(libc::EROFS)
-                        && is_direct_linux_sr_node(normalized) =>
-                {
-                    let ro_fd = open_fd(normalized, libc::O_RDONLY)?;
-                    let block_info = verify_fd(&ro_fd)?;
-                    if block_info.kind != DeviceKind::Block {
-                        return Err(not_optical());
+                let mut sg_open_err = None;
+                if let Some(sg_path) = find_paired_sg(&block_info.sys_device) {
+                    match open_fd(&sg_path, libc::O_RDWR) {
+                        Ok(sg_fd) => {
+                            let generic_info = verify_fd(&sg_fd)?;
+                            if generic_info.kind != DeviceKind::Char
+                                || generic_info.reservation_key != block_info.reservation_key
+                            {
+                                return Err(not_optical());
+                            }
+                            return Ok((sg_fd, generic_info));
+                        }
+                        Err(err) => sg_open_err = Some(err),
                     }
-                    let Some(sg_path) = find_paired_sg(&block_info.sys_device) else {
-                        return Err(erofs);
-                    };
-                    let sg_fd = open_fd(&sg_path, libc::O_RDWR)?;
-                    let generic_info = verify_fd(&sg_fd)?;
-                    if generic_info.kind != DeviceKind::Char
-                        || generic_info.reservation_key != block_info.reservation_key
-                    {
-                        return Err(not_optical());
-                    }
-                    Ok((sg_fd, generic_info))
                 }
-                Err(err) => Err(err),
-            }
-        }
-        // OpticalRead tries O_RDWR first (with paired /dev/sgM fallback on EROFS)
-        // so SET CD SPEED (0xbb) succeeds under standard uaccess, falling back to
-        // O_RDONLY only on EACCES/EROFS.
-        AccessMode::OpticalRead => match open_fd(normalized, libc::O_RDWR) {
-            Ok(fd) => {
+                match open_fd(normalized, libc::O_RDWR) {
+                    Ok(fd) => {
+                        let verified = verify_fd(&fd)?;
+                        Ok((fd, verified))
+                    }
+                    Err(sr_err) => {
+                        if sr_err.raw_os_error() == Some(libc::EROFS) {
+                            if let Some(sg_err) = sg_open_err {
+                                return Err(sg_err);
+                            }
+                        }
+                        Err(sr_err)
+                    }
+                }
+            } else {
+                let fd = open_fd(normalized, libc::O_RDWR)?;
                 let verified = verify_fd(&fd)?;
                 Ok((fd, verified))
             }
-            Err(err) if err.raw_os_error() == Some(libc::EROFS) => {
+        }
+        // OpticalRead prefers the paired `/dev/sgM` node `O_RDWR` on `/dev/sr*`
+        // so `SET CD SPEED` (0xbb) and direct SCSI reads bypass block-layer
+        // command filtering under standard `uaccess`/`cdrom` permissions,
+        // falling back to `/dev/sr*` `O_RDWR` then `O_RDONLY`.
+        AccessMode::OpticalRead => {
+            if is_direct_linux_sr_node(normalized) {
                 let ro_fd = open_fd(normalized, libc::O_RDONLY)?;
                 let block_info = verify_fd(&ro_fd)?;
-                if is_direct_linux_sr_node(normalized) && block_info.kind == DeviceKind::Block {
+                if block_info.kind == DeviceKind::Block {
                     if let Some(sg_path) = find_paired_sg(&block_info.sys_device) {
                         if let Ok(sg_fd) = open_fd(&sg_path, libc::O_RDWR) {
                             if let Ok(generic_info) = verify_fd(&sg_fd) {
@@ -267,16 +279,32 @@ where
                             }
                         }
                     }
+                    match open_fd(normalized, libc::O_RDWR) {
+                        Ok(fd) => {
+                            let verified = verify_fd(&fd)?;
+                            return Ok((fd, verified));
+                        }
+                        Err(err)
+                            if matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES)) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
                 Ok((ro_fd, block_info))
+            } else {
+                match open_fd(normalized, libc::O_RDWR) {
+                    Ok(fd) => {
+                        let verified = verify_fd(&fd)?;
+                        Ok((fd, verified))
+                    }
+                    Err(err) if matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES)) => {
+                        let ro_fd = open_fd(normalized, libc::O_RDONLY)?;
+                        let verified = verify_fd(&ro_fd)?;
+                        Ok((ro_fd, verified))
+                    }
+                    Err(err) => Err(err),
+                }
             }
-            Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
-                let ro_fd = open_fd(normalized, libc::O_RDONLY)?;
-                let verified = verify_fd(&ro_fd)?;
-                Ok((ro_fd, verified))
-            }
-            Err(err) => Err(err),
-        },
+        }
     }
 }
 
@@ -1421,10 +1449,11 @@ mod tests {
     }
 
     #[test]
-    fn read_write_erofs_falls_back_to_paired_sg_and_never_downgrades_on_eacces() {
-        // Regression: ReadWrite/Discovery on read-only optical media (/dev/sr0 EROFS) must
-        // open paired /dev/sg2 O_RDWR preserving the same sysfs reservation key, while EACCES
-        // must never silently downgrade to O_RDONLY.
+    fn read_write_prefers_paired_sg_over_sr_even_when_sr_rdwr_would_succeed() {
+        // Regression: Linux `open("/dev/sr0", O_RDWR | O_NONBLOCK)` succeeds even on
+        // pressed Blu-ray discs, but `blk_verify_command()` then rejects `0x3b` WRITE BUFFER
+        // (LG Upload and Pioneer Trigger) with EPERM. ReadWrite/Discovery/Fingerprint on
+        // `/dev/sr*` must prefer paired `/dev/sgM` O_RDWR first and never downgrade on EACCES.
         let shared_key = b"/sys/devices/pci0/usb1/host0/target0:0:0/0:0:0:0".to_vec();
         let make_verified = |kind: DeviceKind| VerifiedOpticalFd {
             kind,
@@ -1434,40 +1463,73 @@ mod tests {
             reservation_key: shared_key.clone(),
         };
 
-        let mut attempts = Vec::new();
-        let ((opened_path, opened_flags), verified) = open_optical_fd_for_mode(
+        for mode in [
+            AccessMode::Fingerprint,
+            AccessMode::Discovery,
+            AccessMode::ReadWrite,
+        ] {
+            let mut attempts = Vec::new();
+            let ((opened_path, opened_flags), verified) = open_optical_fd_for_mode(
+                Path::new("/dev/sr0"),
+                mode,
+                |path, flags| {
+                    attempts.push((path.to_path_buf(), flags));
+                    Ok((path.to_path_buf(), flags))
+                },
+                |(path, _)| {
+                    Ok(make_verified(if path == Path::new("/dev/sg2") {
+                        DeviceKind::Char
+                    } else {
+                        DeviceKind::Block
+                    }))
+                },
+                |_| Some(PathBuf::from("/dev/sg2")),
+            )
+            .unwrap();
+            assert_eq!(opened_path, PathBuf::from("/dev/sg2"));
+            assert_eq!(opened_flags, libc::O_RDWR);
+            assert_eq!(verified.kind, DeviceKind::Char);
+            assert_eq!(verified.reservation_key, shared_key);
+            assert_eq!(
+                attempts,
+                vec![
+                    (PathBuf::from("/dev/sr0"), libc::O_RDONLY),
+                    (PathBuf::from("/dev/sg2"), libc::O_RDWR),
+                ]
+            );
+        }
+
+        // When no paired sg node exists, fall back to `/dev/sr0` O_RDWR (root/CAP_SYS_RAWIO).
+        let ((fallback_path, fallback_flags), fallback_verified) = open_optical_fd_for_mode(
+            Path::new("/dev/sr0"),
+            AccessMode::ReadWrite,
+            |path, flags| Ok((path.to_path_buf(), flags)),
+            |_| Ok(make_verified(DeviceKind::Block)),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(fallback_path, PathBuf::from("/dev/sr0"));
+        assert_eq!(fallback_flags, libc::O_RDWR);
+        assert_eq!(fallback_verified.kind, DeviceKind::Block);
+
+        // When paired sg returns EACCES and sr0 returns EROFS, surface EACCES from sg.
+        let err = open_optical_fd_for_mode(
             Path::new("/dev/sr0"),
             AccessMode::ReadWrite,
             |path, flags| {
-                attempts.push((path.to_path_buf(), flags));
-                if path == Path::new("/dev/sr0") && flags == libc::O_RDWR {
+                if path == Path::new("/dev/sg2") {
+                    Err(io::Error::from_raw_os_error(libc::EACCES))
+                } else if path == Path::new("/dev/sr0") && flags == libc::O_RDWR {
                     Err(io::Error::from_raw_os_error(libc::EROFS))
                 } else {
                     Ok((path.to_path_buf(), flags))
                 }
             },
-            |(path, _)| {
-                Ok(make_verified(if path == Path::new("/dev/sg2") {
-                    DeviceKind::Char
-                } else {
-                    DeviceKind::Block
-                }))
-            },
+            |_| Ok(make_verified(DeviceKind::Block)),
             |_| Some(PathBuf::from("/dev/sg2")),
         )
-        .unwrap();
-        assert_eq!(opened_path, PathBuf::from("/dev/sg2"));
-        assert_eq!(opened_flags, libc::O_RDWR);
-        assert_eq!(verified.kind, DeviceKind::Char);
-        assert_eq!(verified.reservation_key, shared_key);
-        assert_eq!(
-            attempts,
-            vec![
-                (PathBuf::from("/dev/sr0"), libc::O_RDWR),
-                (PathBuf::from("/dev/sr0"), libc::O_RDONLY),
-                (PathBuf::from("/dev/sg2"), libc::O_RDWR),
-            ]
-        );
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let err = open_optical_fd_for_mode(
             Path::new("/dev/sr0"),
@@ -1481,9 +1543,10 @@ mod tests {
     }
 
     #[test]
-    fn optical_read_prefers_rdwr_then_paired_sg_then_readonly() {
-        // Regression: OpticalRead tries O_RDWR first (and paired /dev/sg2 on EROFS) for
-        // SET CD SPEED, falling back to O_RDONLY only on EACCES/EROFS.
+    fn optical_read_prefers_paired_sg_then_sr_rdwr_then_readonly() {
+        // Regression: OpticalRead prefers paired /dev/sg2 O_RDWR so SET CD SPEED and
+        // direct SCSI reads bypass block-layer command filters, falling back to /dev/sr0
+        // O_RDWR then O_RDONLY when sg is absent or inaccessible.
         let shared_key = b"/sys/devices/pci0/usb1/host0/target0:0:0/0:0:0:0".to_vec();
         let make_verified = |kind: DeviceKind| VerifiedOpticalFd {
             kind,
@@ -1493,12 +1556,29 @@ mod tests {
             reservation_key: shared_key.clone(),
         };
 
+        let ((path, flags), verified) = open_optical_fd_for_mode(
+            Path::new("/dev/sr0"),
+            AccessMode::OpticalRead,
+            |p, f| Ok((p.to_path_buf(), f)),
+            |(p, _)| {
+                Ok(make_verified(if p == Path::new("/dev/sg2") {
+                    DeviceKind::Char
+                } else {
+                    DeviceKind::Block
+                }))
+            },
+            |_| Some(PathBuf::from("/dev/sg2")),
+        )
+        .unwrap();
+        assert_eq!((path, flags), (PathBuf::from("/dev/sg2"), libc::O_RDWR));
+        assert_eq!(verified.kind, DeviceKind::Char);
+
         let ((path, flags), _) = open_optical_fd_for_mode(
             Path::new("/dev/sr0"),
             AccessMode::OpticalRead,
             |p, f| Ok((p.to_path_buf(), f)),
             |_| Ok(make_verified(DeviceKind::Block)),
-            |_| panic!("should not query paired sg when sr0 O_RDWR succeeds"),
+            |_| None,
         )
         .unwrap();
         assert_eq!((path, flags), (PathBuf::from("/dev/sr0"), libc::O_RDWR));

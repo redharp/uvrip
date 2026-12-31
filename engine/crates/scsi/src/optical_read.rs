@@ -31,7 +31,10 @@ const SCSI_STATUS_CHECK_CONDITION: u8 = 0x02;
 
 const FUA_FLAG: u8 = 0x08;
 const SENSE_ILLEGAL_OPCODE: SenseCode = SenseCode::new(0x05, 0x20, 0x00);
-const SENSE_BECOMING_READY: SenseCode = SenseCode::new(0x02, 0x04, 0x01);
+
+const fn is_transient_not_ready(sense: SenseCode) -> bool {
+    sense.key == 0x02 && sense.asc == 0x04 && matches!(sense.ascq, 0x00 | 0x01 | 0x07 | 0x08)
+}
 
 type ReopenCallback<T> = Box<dyn FnMut() -> io::Result<T> + Send>;
 
@@ -471,7 +474,7 @@ fn wait_ready<T: ScsiTransport>(
                     format!("no optical medium present ({sense})"),
                 ));
             }
-            Err(TransportError::Sense(sense)) if sense == SENSE_BECOMING_READY => {
+            Err(TransportError::Sense(sense)) if is_transient_not_ready(sense) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let sleep_for = poll_interval.min(left);
                 if sleep_for.is_zero() {
@@ -545,11 +548,11 @@ fn query_capacity_with_timing<T: ScsiTransport>(
                     format!("no optical medium present ({sense})"),
                 ));
             }
-            Err(TransportError::Sense(sense)) if sense == SENSE_BECOMING_READY && !waited_ready => {
+            Err(TransportError::Sense(sense)) if is_transient_not_ready(sense) && !waited_ready => {
                 waited_ready = true;
                 wait_ready(transport, ready_timeout, poll_interval)?;
             }
-            Err(TransportError::Sense(sense)) if sense.key == 0x06 && unit_attentions < 2 => {
+            Err(TransportError::Sense(sense)) if sense.key == 0x06 && unit_attentions < 3 => {
                 unit_attentions += 1;
             }
             Err(err) => {
@@ -1331,6 +1334,25 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Regression: drives reporting 02/04/00 (cause not reportable) or 02/04/07
+        // (operation in progress) right after tray close must wait for readiness rather
+        // than failing immediately.
+        for ascq in [0x00u8, 0x07, 0x08] {
+            let mut tray_mock = MockScsi::new([
+                fixed_sense(0x70, 0x02, 0x04, ascq),
+                fixed_sense(0x70, 0x02, 0x04, ascq),
+                good_response(Vec::new()),
+                good_response(capacity_payload(4096)),
+            ]);
+            let sectors = query_capacity_with_timing(
+                &mut tray_mock,
+                Duration::from_millis(200),
+                Duration::from_millis(1),
+            )
+            .unwrap();
+            assert_eq!(sectors, 4096);
+        }
     }
 
     #[test]

@@ -1,0 +1,213 @@
+name: Release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.2.1 or v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  prepare:
+    name: Validate release version
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: meta
+        name: Normalize and verify workspace version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+
+          raw = os.environ["INPUT_VERSION"].strip()
+          version = raw[1:] if raw.startswith("v") else raw
+          if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version):
+              sys.exit(f"Invalid version {raw!r}; expected x.y.z or vx.y.z")
+
+          cargo_toml = pathlib.Path("engine/Cargo.toml").read_text(encoding="utf-8")
+          match = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', cargo_toml)
+          if not match:
+              sys.exit("Could not find workspace version in engine/Cargo.toml")
+          crate_version = match.group(1)
+          if crate_version != version:
+              sys.exit(
+                  f"Requested version {version} does not match engine/Cargo.toml version {crate_version}"
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag=v{version}\n")
+          print(f"Validated release v{version}")
+          PY
+
+  build:
+    name: Package (${{ matrix.platform }})
+    needs: prepare
+    if: github.server_url == 'https://github.com'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            binary: uvrip
+            archive_ext: tar.gz
+          - platform: macos-arm64
+            target: aarch64-apple-darwin
+            runner: macos-15
+            binary: uvrip
+            archive_ext: tar.gz
+          - platform: macos-x86_64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel
+            binary: uvrip
+            archive_ext: tar.gz
+          - platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            binary: uvrip.exe
+            archive_ext: zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+      - name: Build release CLI
+        shell: bash
+        working-directory: engine
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: cargo build --release --locked -p uvrip-cli --bin uvrip
+      - name: Ad-hoc sign macOS binary
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="engine/target/release/${{ matrix.binary }}"
+          codesign --force --sign - "$bin"
+          codesign --verify --strict "$bin"
+          lipo -archs "$bin"
+          otool -L "$bin"
+      - name: Smoke test NDJSON protocol
+        shell: python
+        env:
+          UVRIP_BIN: engine/target/release/${{ matrix.binary }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          import json, os, pathlib, subprocess, tempfile
+
+          binary = pathlib.Path(os.environ["UVRIP_BIN"]).resolve()
+          version_out = subprocess.check_output([str(binary), "--version"], text=True).strip()
+          assert os.environ["EXPECTED_VERSION"] in version_out, version_out
+
+          scan = subprocess.check_output(
+              [str(binary), "scan", "--device", "mock://", "--mock-titles", "2", "--json"],
+              text=True,
+          )
+          scan_frames = [json.loads(line) for line in scan.splitlines()]
+          assert scan_frames[-1]["type"] == "result" and scan_frames[-1]["v"] == 1, scan_frames
+          assert [t["index"] for t in scan_frames[-1]["titles"]] == [0, 1], scan_frames
+          assert any(f["type"] == "progress" for f in scan_frames), scan_frames
+
+          with tempfile.TemporaryDirectory() as tmp:
+              rip = subprocess.check_output(
+                  [
+                      str(binary),
+                      "rip",
+                      "--device",
+                      "mock://",
+                      "--mock-titles",
+                      "2",
+                      "--title",
+                      "0",
+                      "--output",
+                      tmp,
+                      "--json",
+                      "--log-frames",
+                  ],
+                  text=True,
+              )
+              rip_frames = [json.loads(line) for line in rip.splitlines()]
+              assert rip_frames[-1]["type"] == "result" and rip_frames[-1]["v"] == 1, rip_frames
+      - name: Audit and package deterministic archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BINARY: engine/target/release/${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          PYTHON=python3
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PYTHON=python
+          fi
+          "$PYTHON" tools/package_release.py package \
+            --target "$TARGET" \
+            --version "$VERSION" \
+            --binary "$BINARY" \
+            --out-dir dist \
+            --max-glibc 2.35
+      - name: Upload platform archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-asset-${{ matrix.platform }}
+          path: dist/uvrip-v${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+  bundle:
+    name: Assemble release bundle
+    needs: [prepare, build]
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Download platform archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-asset-*
+          path: dist
+          merge-multiple: true
+      - name: Generate and verify SHA256SUMS
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 tools/package_release.py checksums --dist-dir dist --version "$VERSION"
+          (cd dist && sha256sum -c SHA256SUMS)
+          ls -la dist
+      - name: Upload release bundle for offline signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uvrip-v${{ needs.prepare.outputs.version }}-release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

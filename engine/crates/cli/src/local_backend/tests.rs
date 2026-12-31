@@ -2081,7 +2081,11 @@ fn ioreg_selectors_and_linux_sg_nodes_are_recognized_and_malformed_ones_rejected
     assert!(!is_linux_sg_device_path(Path::new("/dev/sr0")));
     assert!(is_linux_optical_device_node(Path::new("/dev/sr0")));
     assert!(is_linux_optical_device_node(Path::new("/dev/sg0")));
+    assert!(is_linux_optical_device_path(Path::new("/dev/sr0")));
+    assert!(is_linux_optical_device_path(Path::new("/dev/sg0")));
     assert!(!is_linux_optical_device_node(Path::new("/dev/sda1")));
+    assert!(!is_linux_optical_device_path(Path::new("/dev/sda1")));
+    assert!(!is_linux_optical_device_path(Path::new("/tmp/image.iso")));
     assert_eq!(
         resolve_optical_device_for_rip("/dev/sg0").as_deref(),
         Some("/dev/sg0")

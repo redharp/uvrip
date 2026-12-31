@@ -26,3 +26,5 @@ drive-fingerprint.json
 *.pfx
 *.p12
 .DS_Store
+__pycache__/
+*.py[cod]

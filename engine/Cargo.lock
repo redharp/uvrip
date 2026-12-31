@@ -236,7 +236,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "uvrip-bdmv-mux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32fast",
  "memchr",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32fast",
  "hex",
@@ -270,18 +270,18 @@ dependencies = [
 
 [[package]]
 name = "uvrip-crypto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
 ]
 
 [[package]]
 name = "uvrip-diag"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "uvrip-disc-keys"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "uvrip-crypto",
  "uvrip-diag",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-domain"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hex",
  "serde",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-drive-init"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "sha2",
  "thiserror",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-mkv-verify"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32fast",
  "serde",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-playlist"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-scsi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "uvrip-drive-init",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-testgen"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32fast",
  "serde",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-transport"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32fast",
  "libc",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "uvrip-udf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32fast",
  "thiserror",

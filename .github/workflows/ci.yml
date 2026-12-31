@@ -71,6 +71,20 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build release CLI
         run: cargo build --release --locked -p uvrip-cli --bin uvrip
+      - name: Verify Windows static CRT linkage
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          import subprocess, sys
+          subprocess.check_call([
+              sys.executable,
+              "../tools/package_release.py",
+              "audit",
+              "--target",
+              "x86_64-pc-windows-msvc",
+              "--binary",
+              "target/release/uvrip.exe",
+          ])
       - name: Check the release executable against the demo
         shell: python
         env:
@@ -93,6 +107,18 @@ jobs:
           path: engine/target/release/${{ matrix.binary }}
           if-no-files-found: error
           retention-days: 7
+
+  tools:
+    name: Release tools
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Test release packaging and manifest tools
+        run: make test-tools
 
   msrv:
     name: Minimum Rust version
@@ -130,7 +156,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           dirname "$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)" >> "$GITHUB_PATH"
       - name: Check, test and build
-        run: make lint test build
+        run: make lint test build test-tools
       - name: Check the minimum Rust version
         working-directory: engine
         run: rustup run "$RUST_MSRV" cargo check --workspace --locked --all-targets
