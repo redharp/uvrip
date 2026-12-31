@@ -146,10 +146,9 @@ A profile also sets the chunk size for UDF images. Linux and macOS go direct on 
 
 ### macOS
 
-Build with `make build` from the repository root (Rust plus the Xcode Command Line Tools), then:
+Download a release archive from GitHub (Apple Silicon or Intel) or build with `make build` from the repository root (Rust plus the Xcode Command Line Tools), then:
 
 ```sh
-cd engine/target/release
 ./uvrip drives                                           # IOKit listing with ioreg: IDs
 ./uvrip scan --device "/Volumes/My Disc"                 # mounted, stays mounted
 ./uvrip rip  --device /dev/disk4 --title 0 --output ./rips

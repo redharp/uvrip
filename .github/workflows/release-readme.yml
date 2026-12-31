@@ -1,0 +1,93 @@
+name: Sync README release links
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-readme-release-links
+  cancel-in-progress: false
+
+jobs:
+  update-readme:
+    name: Update README download links
+    if: github.server_url == 'https://github.com' && !github.event.release.prerelease && !github.event.release.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+
+      - name: Update README.md links for the published release
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess, sys
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              print(f"Skipping non-stable release tag: {tag}")
+              sys.exit(0)
+
+          release = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/releases/tags/{tag}"], text=True
+              )
+          )
+          assets = {asset["name"] for asset in release.get("assets", [])}
+          required = {
+              f"uvrip-{tag}-windows-x86_64.zip",
+              f"uvrip-{tag}-linux-x86_64.tar.gz",
+              f"uvrip-{tag}-macos-arm64.tar.gz",
+              f"uvrip-{tag}-macos-x86_64.tar.gz",
+              "SHA256SUMS",
+          }
+          missing = sorted(required - assets)
+          if missing:
+              sys.exit(f"Release {tag} is missing expected assets: {', '.join(missing)}")
+
+          readme = pathlib.Path("README.md")
+          original = readme.read_text(encoding="utf-8")
+          updated = re.sub(
+              rf"https://github\.com/{re.escape(repo)}/releases/download/v\d+\.\d+\.\d+/uvrip-v\d+\.\d+\.\d+-",
+              f"https://github.com/{repo}/releases/download/{tag}/uvrip-{tag}-",
+              original,
+          )
+          updated = re.sub(
+              rf"https://github\.com/{re.escape(repo)}/releases/download/v\d+\.\d+\.\d+/SHA256SUMS",
+              f"https://github.com/{repo}/releases/download/{tag}/SHA256SUMS",
+              updated,
+          )
+          updated = re.sub(
+              rf"https://github\.com/{re.escape(repo)}/releases/tag/v\d+\.\d+\.\d+\">v\d+\.\d+\.\d+ release notes",
+              f'https://github.com/{repo}/releases/tag/{tag}">{tag} release notes',
+              updated,
+          )
+          if updated == original:
+              print(f"README.md already points to {tag}")
+              sys.exit(0)
+          readme.write_text(updated, encoding="utf-8")
+          print(f"Updated README.md links to {tag}")
+          PY
+
+      - name: Commit and push updated README.md
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if git diff --quiet -- README.md; then
+            echo "No README changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "Update README download links for ${TAG}"
+          git push origin HEAD:refs/heads/main

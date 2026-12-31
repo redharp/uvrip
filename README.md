@@ -10,9 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/redharp/uvrip/releases/download/v0.1.0/uvrip-v0.1.0-windows-x86_64.zip"><img src="docs/images/download-windows.svg" width="148" alt="Download UVRIP for Windows x64 (ZIP)"></a> &nbsp;
-  <a href="https://github.com/redharp/uvrip/releases/download/v0.1.0/uvrip-v0.1.0-linux-x86_64.tar.gz"><img src="docs/images/download-linux.svg" width="148" alt="Download UVRIP for Linux x64 (tar.gz)"></a><br>
-  <sub><a href="https://github.com/redharp/uvrip/releases/tag/v0.1.0">v0.1.0 release notes</a> &nbsp;·&nbsp; <a href="https://github.com/redharp/uvrip/releases/download/v0.1.0/SHA256SUMS">SHA-256 checksums</a></sub>
+  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/uvrip-v0.2.0-windows-x86_64.zip"><img src="docs/images/download-windows.svg" width="148" alt="Download UVRIP for Windows x64 (ZIP)"></a> &nbsp;
+  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/uvrip-v0.2.0-linux-x86_64.tar.gz"><img src="docs/images/download-linux.svg" width="148" alt="Download UVRIP for Linux x64 (tar.gz)"></a> &nbsp;
+  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/uvrip-v0.2.0-macos-arm64.tar.gz"><img src="docs/images/download-macos.svg" width="148" alt="Download UVRIP for macOS Apple Silicon (tar.gz)"></a><br>
+  <sub><a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/uvrip-v0.2.0-macos-x86_64.tar.gz">macOS Intel (x64)</a> &nbsp;·&nbsp; <a href="https://github.com/redharp/uvrip/releases/tag/v0.2.0">v0.2.0 release notes</a> &nbsp;·&nbsp; <a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/SHA256SUMS">SHA-256 checksums</a></sub>
 </p>
 
 <p align="center">
@@ -49,13 +50,15 @@ Download a build above, extract it, and open a terminal in that folder. Scan, pi
 ./uvrip rip --device /dev/sr0 --title 0 --output ./rips
 ```
 
-**macOS** · Terminal · build from source with Rust 1.88+ and the Xcode Command Line Tools
+**macOS** · Terminal
 
 ```sh
-make build && cd engine/target/release
 ./uvrip drives
+./uvrip scan --device /dev/disk4
 ./uvrip rip --device /dev/disk4 --title 0 --output ./rips
 ```
+
+<sub>macOS builds are unsigned CLI binaries; clear Gatekeeper quarantine (`xattr -dr com.apple.quarantine ./uvrip`) or [build from source](engine/README.md#macos).</sub>
 
 Your movie lands in **`./rips/title_00.mkv`** with every audio and subtitle track. Not sure of the device? `uvrip drives` lists them. `--device` also takes a folder containing `BDMV/` or a UDF disc image, and on macOS a mounted `/Volumes/...` path or the `ioreg:` ID from `drives`.
 
