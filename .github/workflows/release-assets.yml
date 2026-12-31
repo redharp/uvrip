@@ -141,8 +141,6 @@ jobs:
                       "rip",
                       "--device",
                       "mock://",
-                      "--mock-titles",
-                      "2",
                       "--title",
                       "0",
                       "--output",
@@ -155,23 +153,28 @@ jobs:
               rip_frames = [json.loads(line) for line in rip.splitlines()]
               assert rip_frames[-1]["type"] == "result" and rip_frames[-1]["v"] == 1, rip_frames
       - name: Audit and package deterministic archive
-        shell: bash
+        shell: python
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.prepare.outputs.version }}
           BINARY: engine/target/release/${{ matrix.binary }}
         run: |
-          set -euo pipefail
-          PYTHON=python3
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            PYTHON=python
-          fi
-          "$PYTHON" tools/package_release.py package \
-            --target "$TARGET" \
-            --version "$VERSION" \
-            --binary "$BINARY" \
-            --out-dir dist \
-            --max-glibc 2.35
+          import os, subprocess, sys
+          subprocess.check_call([
+              sys.executable,
+              "tools/package_release.py",
+              "package",
+              "--target",
+              os.environ["TARGET"],
+              "--version",
+              os.environ["VERSION"],
+              "--binary",
+              os.environ["BINARY"],
+              "--out-dir",
+              "dist",
+              "--max-glibc",
+              "2.35",
+          ])
       - name: Upload platform archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
