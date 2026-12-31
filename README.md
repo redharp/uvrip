@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/uvrip-v0.2.0-windows-x86_64.zip"><img src="docs/images/download-windows.svg" width="148" alt="Download UVRIP for Windows x64 (ZIP)"></a> &nbsp;
-  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/uvrip-v0.2.0-linux-x86_64.tar.gz"><img src="docs/images/download-linux.svg" width="148" alt="Download UVRIP for Linux x64 (tar.gz)"></a> &nbsp;
-  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/uvrip-v0.2.0-macos-arm64.tar.gz"><img src="docs/images/download-macos.svg" width="148" alt="Download UVRIP for macOS Apple Silicon (tar.gz)"></a><br>
-  <sub><a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/uvrip-v0.2.0-macos-x86_64.tar.gz">macOS Intel (x64)</a> &nbsp;·&nbsp; <a href="https://github.com/redharp/uvrip/releases/tag/v0.2.0">v0.2.0 release notes</a> &nbsp;·&nbsp; <a href="https://github.com/redharp/uvrip/releases/download/v0.2.0/SHA256SUMS">SHA-256 checksums</a></sub>
+  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.1/uvrip-v0.2.1-windows-x86_64.zip"><img src="docs/images/download-windows.svg" width="148" alt="Download UVRIP for Windows x64 (ZIP)"></a> &nbsp;
+  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.1/uvrip-v0.2.1-linux-x86_64.tar.gz"><img src="docs/images/download-linux.svg" width="148" alt="Download UVRIP for Linux x64 (tar.gz)"></a> &nbsp;
+  <a href="https://github.com/redharp/uvrip/releases/download/v0.2.1/uvrip-v0.2.1-macos-arm64.tar.gz"><img src="docs/images/download-macos.svg" width="148" alt="Download UVRIP for macOS Apple Silicon (tar.gz)"></a><br>
+  <sub><a href="https://github.com/redharp/uvrip/releases/download/v0.2.1/uvrip-v0.2.1-macos-x86_64.tar.gz">macOS Intel (x64)</a> &nbsp;·&nbsp; <a href="https://github.com/redharp/uvrip/releases/tag/v0.2.1">v0.2.1 release notes</a> &nbsp;·&nbsp; <a href="https://github.com/redharp/uvrip/releases/download/v0.2.1/SHA256SUMS">SHA-256 checksums</a></sub>
 </p>
 
 <p align="center">
