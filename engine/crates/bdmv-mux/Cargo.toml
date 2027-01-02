@@ -11,7 +11,10 @@ workspace = true
 [dependencies]
 crc32fast.workspace = true
 memchr = "2.8"
+sha2.workspace = true
+hex.workspace = true
 thiserror.workspace = true
+uvrip-audio-dsp = { path = "../audio-dsp" }
 
 [dev-dependencies]
 uvrip-mkv-verify = { path = "../mkv-verify" }

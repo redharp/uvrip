@@ -6,6 +6,9 @@ use uvrip_transport::{ReadProfile, OPTICAL_SECTOR_BYTES};
 use crate::AccessMode;
 
 pub(crate) const MAX_TRANSFER: usize = 16 * 1024;
+/// Maximum transfer size for a single MMC `READ DISC STRUCTURE (0xAD)` format `0x07`
+/// MKB pack (4-byte header + up to 32 KiB pack payload, rounded to 36 KiB).
+pub(crate) const MAX_MKB_PACK_TRANSFER: usize = 36 * 1024;
 pub(crate) const MAX_OPTICAL_READ_TRANSFER: usize =
     ReadProfile::MAX_CHUNK_SECTORS as usize * OPTICAL_SECTOR_BYTES;
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(120);
@@ -39,15 +42,21 @@ pub(crate) fn validate_request(
         DataTransfer::Read(len) => (len, TransferDirection::DataIn),
         DataTransfer::Write(data) => (data.len(), TransferDirection::DataOut),
     };
-    let is_optical_read_data = is_optical_read_data_command(request);
+    let is_optical_read_data =
+        is_optical_read_data_command(request) || is_cdda_read_cd_command(request);
+    let is_dvda_mkb_read = is_dvda_mkb_read_command(request);
     let max_transfer = if is_optical_read_data {
         MAX_OPTICAL_READ_TRANSFER
+    } else if is_dvda_mkb_read {
+        MAX_MKB_PACK_TRANSFER
     } else {
         MAX_TRANSFER
     };
     if transfer_len > max_transfer {
         return Err(invalid_input(if is_optical_read_data {
             "SCSI optical read exceeds the 512 KiB buffer limit"
+        } else if is_dvda_mkb_read {
+            "SCSI MKB structure read exceeds the 36 KiB buffer limit"
         } else {
             "SCSI transfer exceeds the 16 KiB buffer limit"
         }));
@@ -64,7 +73,10 @@ pub(crate) fn validate_request(
         AccessMode::OpticalRead => {
             is_standard_discovery(request)
                 || is_optical_read_data
+                || is_cdda_metadata_command(request)
                 || is_optical_read_control_command(request)
+                || is_dvda_mkb_read
+                || is_dvda_auth_or_media_id_command(request)
         }
         AccessMode::ReadWrite => true,
     };
@@ -100,6 +112,62 @@ fn is_optical_read_data_command(request: &ScsiRequest<'_>) -> bool {
     transfer_len == blocks as usize * OPTICAL_SECTOR_BYTES
 }
 
+fn is_cdda_read_cd_command(request: &ScsiRequest<'_>) -> bool {
+    let DataTransfer::Read(transfer_len) = request.transfer else {
+        return false;
+    };
+    let [0xbe, expected_type, _, _, _, _, b6, b7, b8, flags, subchannel, 0] = *request.cdb else {
+        return false;
+    };
+    // Expected Sector Type bits 4..2: 0x00 (all sector types) or 0x04 (CD-DA).
+    if !matches!(expected_type, 0x00 | 0x04) {
+        return false;
+    }
+    let main_bytes = match flags & 0xf8 {
+        0x10 => 2352usize,
+        0x00 => 0usize,
+        _ => return false,
+    };
+    let c2_bytes = match flags & 0x07 {
+        0x00 => 0usize,
+        0x02 => 294usize, // Error Flags = 01b (C2 error pointers)
+        0x04 => 296usize, // Error Flags = 10b (C2 + Block Error)
+        _ => return false,
+    };
+    let sub_bytes = match subchannel {
+        0x00 => 0usize,
+        0x02 => 16usize, // Formatted Q sub-channel
+        _ => return false,
+    };
+    let sector_bytes = main_bytes + c2_bytes + sub_bytes;
+    if sector_bytes == 0 {
+        return false;
+    }
+    let blocks = u32::from_be_bytes([0, b6, b7, b8]);
+    if blocks == 0 {
+        return false;
+    }
+    let Some(expected_len) = (blocks as usize).checked_mul(sector_bytes) else {
+        return false;
+    };
+    expected_len <= MAX_OPTICAL_READ_TRANSFER && transfer_len == expected_len
+}
+
+fn is_cdda_metadata_command(request: &ScsiRequest<'_>) -> bool {
+    let DataTransfer::Read(transfer_len) = request.transfer else {
+        return false;
+    };
+    match request.cdb {
+        // READ TOC/PMA/ATIP (0x43): formats 0x00 (Formatted TOC), 0x02 (Full Raw TOC), 0x05 (CD-Text).
+        [0x43, 0x00 | 0x02, 0x00 | 0x02 | 0x05, 0, 0, 0, _, hi, lo, 0]
+        // READ SUB-CHANNEL (0x42): formats 0x02 (MCN/UPC), 0x03 (per-track ISRC).
+        | [0x42, 0x00 | 0x02, 0x00 | 0x40, 0x02 | 0x03, 0, 0, _, hi, lo, 0] => {
+            transfer_len == usize::from(u16::from_be_bytes([*hi, *lo]))
+        }
+        _ => false,
+    }
+}
+
 fn is_optical_read_control_command(request: &ScsiRequest<'_>) -> bool {
     if !matches!(request.transfer, DataTransfer::Read(0)) {
         return false;
@@ -111,6 +179,65 @@ fn is_optical_read_control_command(request: &ScsiRequest<'_>) -> bool {
             // SEEK(10) (0x2b), 10-byte CDB, zero data transfer.
             | [0x2b, 0, _, _, _, _, 0, 0, 0, 0]
     )
+}
+
+/// Validates MMC `READ DISC STRUCTURE (0xAD)` format `0x07` (DVD-Audio / CPRM MKB).
+fn is_dvda_mkb_read_command(request: &ScsiRequest<'_>) -> bool {
+    let DataTransfer::Read(transfer_len) = request.transfer else {
+        return false;
+    };
+    match request.cdb {
+        // READ DISC STRUCTURE (0xAD), media_type=0 (DVD), pack address (bytes 2..6),
+        // layer=0, format=0x07 (MKB), 16-bit allocation length, AGID in top 2 bits of byte 10.
+        [0xad, 0x00, _, _, _, _, 0x00, 0x07, hi, lo, agid, 0x00] if agid.trailing_zeros() >= 6 => {
+            transfer_len >= 4 && transfer_len == usize::from(u16::from_be_bytes([*hi, *lo]))
+        }
+        _ => false,
+    }
+}
+
+/// Validates read-only DVD-Audio CPPM structure and AGID bus-authentication commands:
+/// - `READ DISC STRUCTURE (0xAD)` format `0x06` (Media ID / Album Identifier)
+/// - `REPORT KEY (0xA4)` (key class `0x00`, standard CSS/CPPM/CPRM key formats)
+/// - `SEND KEY (0xA3)` (key class `0x00`, standard AGID challenge/key2/invalidate formats)
+fn is_dvda_auth_or_media_id_command(request: &ScsiRequest<'_>) -> bool {
+    match (request.cdb, request.transfer) {
+        // READ DISC STRUCTURE (0xAD) format 0x06 (Media ID / Album Identifier).
+        (
+            [0xad, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, hi, lo, agid, 0x00],
+            DataTransfer::Read(transfer_len),
+        ) if agid.trailing_zeros() >= 6 => {
+            transfer_len >= 4 && transfer_len == usize::from(u16::from_be_bytes([*hi, *lo]))
+        }
+        // REPORT KEY (0xA4), key class 0x00 (DVD CSS/CPPM/CPRM).
+        (
+            [0xa4, 0x00, _, _, _, _, 0x00, 0x00, hi, lo, agid_fmt, 0x00],
+            DataTransfer::Read(transfer_len),
+        ) => {
+            let expected = match *agid_fmt & 0x3f {
+                0x00 | 0x05 | 0x08 | 0x11 => 8,
+                0x01 => 16,
+                0x02 | 0x04 => 12,
+                0x3f => 0,
+                _ => return false,
+            };
+            transfer_len == expected && transfer_len == usize::from(u16::from_be_bytes([*hi, *lo]))
+        }
+        // SEND KEY (0xA3), key class 0x00 (DVD CSS/CPPM/CPRM bus-auth handshake / AGID release).
+        (
+            [0xa3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, hi, lo, agid_fmt, 0x00],
+            DataTransfer::Write(data),
+        ) => {
+            let expected = match *agid_fmt & 0x3f {
+                0x01 => 16,
+                0x03 => 12,
+                0x3f => 0,
+                _ => return false,
+            };
+            data.len() == expected && data.len() == usize::from(u16::from_be_bytes([*hi, *lo]))
+        }
+        _ => false,
+    }
 }
 
 fn is_standard_discovery(request: &ScsiRequest<'_>) -> bool {

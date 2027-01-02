@@ -19,6 +19,7 @@ mod macos_task;
 pub use macos::{
     open_optical_disk, optical_disk, optical_registry_id, optical_services, start_empty_drive,
 };
+pub mod cdda;
 pub mod optical_read;
 #[cfg(any(windows, test))]
 mod packet;
@@ -28,7 +29,13 @@ mod request;
 #[allow(unsafe_code)]
 mod windows;
 
-pub use optical_read::ScsiOpticalTransport;
+pub use cdda::{
+    probe_optical_profile, query_current_profile, CddaC2Mode, CddaReadOptions, CddaReadResult,
+    CddaSubchannelMode, CddaTransport, ScsiCddaTransport, SubChannelFormat, TocFormat,
+    CDDA_C2_BLOCK_BYTES, CDDA_C2_BYTES, CDDA_SECTOR_BYTES, CDDA_SUBCHANNEL_Q_BYTES, CD_PROFILE_CDR,
+    CD_PROFILE_CDROM, CD_PROFILE_CDRW,
+};
+pub use optical_read::{DvdaKeyTransport, ScsiOpticalTransport};
 
 /// Name of the native SCSI pass-through transport compiled for this target.
 #[cfg(windows)]
@@ -58,8 +65,9 @@ pub enum AccessMode {
     /// direct Pioneer fingerprint reads. No mapping or data-out commands.
     Fingerprint,
     /// Reserves the optical drive for an optical read session and permits only
-    /// standard discovery commands, `READ(10)`, `READ(12)`, `SET CD SPEED`, and
-    /// `SEEK(10)`. Opens the device read-only on platforms that allow it.
+    /// standard discovery commands, `READ(10)`, `READ(12)`, `READ CD`,
+    /// `READ TOC/PMA/ATIP`, `READ SUB-CHANNEL`, `SET CD SPEED`, and `SEEK(10)`.
+    /// Opens the device read-only on platforms that allow it.
     OpticalRead,
     /// Reserves the optical device for one read-write session at a time.
     ReadWrite,
@@ -373,6 +381,58 @@ fn unsupported() -> io::Error {
 }
 
 #[cfg(any(windows, test))]
+pub(crate) const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+#[cfg(any(windows, test))]
+pub(crate) const WIN32_ERROR_SHARING_VIOLATION: u32 = 32;
+#[cfg(any(windows, test))]
+pub(crate) const WIN32_ERROR_LOCK_VIOLATION: u32 = 33;
+#[cfg(any(windows, test))]
+pub(crate) const WIN32_ERROR_BUSY: u32 = 170;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoragePropertyOutcome {
+    Found((String, String, String)),
+    /// Another process holds the drive exclusively or access is denied; never
+    /// fall back to `CreateFileW(GENERIC_READ | GENERIC_WRITE)` + `INQUIRY 96B`.
+    BusyOrDenied(u32),
+    /// Zero-access descriptor query was unavailable or lacked strings for a
+    /// non-busy reason; caller may try the SCSI `INQUIRY` fallback.
+    Unavailable,
+}
+
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) const fn classify_windows_storage_property_error(
+    win32_error: u32,
+) -> StoragePropertyOutcome {
+    if matches!(
+        win32_error,
+        WIN32_ERROR_ACCESS_DENIED
+            | WIN32_ERROR_SHARING_VIOLATION
+            | WIN32_ERROR_LOCK_VIOLATION
+            | WIN32_ERROR_BUSY
+    ) {
+        StoragePropertyOutcome::BusyOrDenied(win32_error)
+    } else {
+        StoragePropertyOutcome::Unavailable
+    }
+}
+
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn resolve_windows_drive_identity(
+    property: StoragePropertyOutcome,
+    inquiry_fallback: impl FnOnce() -> Option<(String, String, String)>,
+) -> (String, String, String) {
+    match property {
+        StoragePropertyOutcome::Found(identity) => identity,
+        StoragePropertyOutcome::BusyOrDenied(_) => (String::new(), String::new(), String::new()),
+        StoragePropertyOutcome::Unavailable => inquiry_fallback().unwrap_or_default(),
+    }
+}
+
+#[cfg(any(windows, test))]
 fn normalize_drive_letter(device: &str) -> io::Result<u8> {
     match device.as_bytes() {
         [letter, b':']
@@ -467,6 +527,62 @@ mod tests {
         assert_eq!(parse_storage_adapter_descriptor(&buf[..15]), None);
         buf[12..16].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(parse_storage_adapter_descriptor(&buf), None);
+    }
+
+    #[test]
+    fn windows_drive_identity_skips_rw_inquiry_fallback_when_drive_is_exclusively_busy() {
+        // Regression: when another process holds an exclusive handle (share=0)
+        // causes CreateFileW(access=0) or IOCTL_STORAGE_QUERY_PROPERTY to fail with
+        // ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED / ERROR_LOCK_VIOLATION / ERROR_BUSY,
+        // `drives --json` must not fall back to CreateFileW(RW) + INQUIRY 96B.
+        for code in [
+            WIN32_ERROR_ACCESS_DENIED,
+            WIN32_ERROR_SHARING_VIOLATION,
+            WIN32_ERROR_LOCK_VIOLATION,
+            WIN32_ERROR_BUSY,
+        ] {
+            let outcome = classify_windows_storage_property_error(code);
+            assert_eq!(outcome, StoragePropertyOutcome::BusyOrDenied(code));
+            let resolved = resolve_windows_drive_identity(outcome, || {
+                panic!("RW INQUIRY fallback must not run for Win32 busy/denied error {code}");
+            });
+            assert_eq!(resolved, (String::new(), String::new(), String::new()));
+        }
+
+        // Non-busy IOCTL failures (e.g. ERROR_INVALID_FUNCTION=1, ERROR_NOT_SUPPORTED=50)
+        // still allow the SCSI INQUIRY fallback.
+        for code in [1u32, 50u32] {
+            let outcome = classify_windows_storage_property_error(code);
+            assert_eq!(outcome, StoragePropertyOutcome::Unavailable);
+            let mut called = false;
+            let resolved = resolve_windows_drive_identity(outcome, || {
+                called = true;
+                Some(("Slimtype".to_owned(), "EB1".to_owned(), "HLE2".to_owned()))
+            });
+            assert!(called);
+            assert_eq!(
+                resolved,
+                ("Slimtype".to_owned(), "EB1".to_owned(), "HLE2".to_owned())
+            );
+        }
+
+        // Successful zero-access property query returns directly without SCSI INQUIRY.
+        let found = resolve_windows_drive_identity(
+            StoragePropertyOutcome::Found((
+                "PIONEER".to_owned(),
+                "BD-RW BDR-UD04".to_owned(),
+                "1.14".to_owned(),
+            )),
+            || panic!("INQUIRY fallback must not run when StorageDeviceProperty succeeded"),
+        );
+        assert_eq!(
+            found,
+            (
+                "PIONEER".to_owned(),
+                "BD-RW BDR-UD04".to_owned(),
+                "1.14".to_owned()
+            )
+        );
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

@@ -110,6 +110,18 @@ pub mod id {
     pub const CHAP_STRING: &[u8] = &[0x85];
     pub const CHAP_LANGUAGE: &[u8] = &[0x43, 0x7C];
     pub const CHAP_LANGUAGE_BCP47: &[u8] = &[0x43, 0x7D];
+
+    pub const TAGS: &[u8] = &[0x12, 0x54, 0xC3, 0x67];
+    pub const TAG: &[u8] = &[0x73, 0x73];
+    pub const TARGETS: &[u8] = &[0x63, 0xC0];
+    pub const TARGET_TYPE_VALUE: &[u8] = &[0x68, 0xCA];
+    pub const TARGET_TYPE: &[u8] = &[0x63, 0xCA];
+    pub const SIMPLE_TAG: &[u8] = &[0x67, 0xC8];
+    pub const TAG_NAME: &[u8] = &[0x45, 0xA3];
+    pub const TAG_LANGUAGE: &[u8] = &[0x44, 0x7A];
+    pub const TAG_LANGUAGE_BCP47: &[u8] = &[0x44, 0x7B];
+    pub const TAG_DEFAULT: &[u8] = &[0x44, 0x84];
+    pub const TAG_STRING: &[u8] = &[0x44, 0x87];
 }
 
 /// Errors returned by EBML encoding primitives.
@@ -826,4 +838,93 @@ pub fn encode_chapters(editions: &[EditionEntry]) -> Result<Vec<u8>, EbmlError> 
     let mut out = Vec::with_capacity(chapters_body.len() + 8);
     write_element(&mut out, id::CHAPTERS, &chapters_body)?;
     Ok(out)
+}
+
+/// Single key/value Matroska `SimpleTag` (`0x67C8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimpleTag {
+    pub name: String,
+    pub value: String,
+    pub language_bcp47: Option<String>,
+}
+
+/// Matroska `Tag` (`0x7373`) entry with optional target type value (`50` = Album, `30` = Track).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatroskaTag {
+    pub target_type_value: Option<u64>,
+    pub target_type: Option<String>,
+    pub simple_tags: Vec<SimpleTag>,
+}
+
+/// Encodes a Matroska `Tags` (`0x1254C367`) element containing `tags`.
+pub fn encode_tags(tags: &[MatroskaTag]) -> Result<Vec<u8>, EbmlError> {
+    let mut tags_body = Vec::new();
+    for tag in tags {
+        if tag.simple_tags.is_empty() {
+            continue;
+        }
+        let mut entry_body = Vec::new();
+
+        let mut targets_body = Vec::new();
+        if let Some(ttv) = tag.target_type_value {
+            write_uint(&mut targets_body, id::TARGET_TYPE_VALUE, ttv)?;
+        }
+        if let Some(ref tt) = tag.target_type {
+            if !tt.is_empty() {
+                write_string(&mut targets_body, id::TARGET_TYPE, tt)?;
+            }
+        }
+        write_element(&mut entry_body, id::TARGETS, &targets_body)?;
+
+        for st in &tag.simple_tags {
+            if st.name.trim().is_empty() {
+                continue;
+            }
+            let mut simple_body = Vec::new();
+            write_string(&mut simple_body, id::TAG_NAME, &st.name)?;
+            if let Some(ref bcp47) = st.language_bcp47 {
+                write_string(&mut simple_body, id::TAG_LANGUAGE_BCP47, bcp47)?;
+            } else {
+                write_string(&mut simple_body, id::TAG_LANGUAGE, "und")?;
+            }
+            write_uint(&mut simple_body, id::TAG_DEFAULT, 1)?;
+            write_string(&mut simple_body, id::TAG_STRING, &st.value)?;
+            write_element(&mut entry_body, id::SIMPLE_TAG, &simple_body)?;
+        }
+
+        write_element(&mut tags_body, id::TAG, &entry_body)?;
+    }
+
+    let mut out = Vec::with_capacity(tags_body.len() + 8);
+    write_element(&mut out, id::TAGS, &tags_body)?;
+    Ok(out)
+}
+
+/// Converts [`uvrip_audio_dsp::TrackTags`] into Matroska `Tags` entries using
+/// standard `TargetTypeValue` (`30` = Track when `track_number` is set,
+/// otherwise `50` = Album) and canonical uppercase `SimpleTag` keys.
+#[must_use]
+pub fn tags_from_track_tags(tags: &uvrip_audio_dsp::TrackTags) -> Vec<MatroskaTag> {
+    let fields = tags.to_vorbis_fields();
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let (target_type_value, target_type) = if tags.track_number.is_some() {
+        (Some(30), Some("TRACK".to_owned()))
+    } else {
+        (Some(50), Some("ALBUM".to_owned()))
+    };
+    let simple_tags = fields
+        .into_iter()
+        .map(|(name, value)| SimpleTag {
+            name,
+            value,
+            language_bcp47: None,
+        })
+        .collect();
+    vec![MatroskaTag {
+        target_type_value,
+        target_type,
+        simple_tags,
+    }]
 }

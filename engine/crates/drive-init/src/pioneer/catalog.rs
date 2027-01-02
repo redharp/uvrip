@@ -159,6 +159,18 @@ pub fn prepare_read_identified<T: ScsiTransport>(
     )
 }
 
+/// Verifies that an already-active session is still running the bundled UVRIP
+/// resident without repeating warm upload, `disc_operation`, speed switching,
+/// or FUA refresh reads.
+pub fn verify_active_resident_identified<T: ScsiTransport>(
+    transport: &mut T,
+    identity: &CatalogIdentity,
+    runtime: &PreparedCatalogPayloads,
+    cancel: &AtomicBool,
+) -> Result<(), PioneerReadError> {
+    super::read_setup::verify_active_resident(transport, Some(identity.entry().id), runtime, cancel)
+}
+
 /// Every reviewed Pioneer catalog entry.
 #[must_use]
 pub fn entries() -> &'static [CatalogEntry] {

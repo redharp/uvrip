@@ -24,7 +24,7 @@ use crate::args::{parse_args, Command};
 use crate::diagnostics::Recorder;
 use crate::protocol::{
     CancelToken, DrivesResponse, EngineBackend, EngineError, ErrorFrame, NdjsonWriter,
-    ProtocolError, RipRequest, RipResultFrame, ScanOptions, ScanResultFrame,
+    ProtocolError, RipOutput, RipRequest, RipResultFrame, ScanOptions, ScanResultFrame,
 };
 use crate::terminal::Terminal;
 
@@ -89,7 +89,34 @@ fn execute<B: EngineBackend + Sync, W: Write, E: Write>(
     let _events = recorder.install();
     let recorder = &*recorder;
     let is_ndjson = command.is_ndjson();
-    let result = match command {
+    let result = dispatch_command(command, backend, stdout, cancel, recorder, terminal);
+
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            report_failure(
+                &err,
+                is_ndjson && terminal.is_none(),
+                recorder,
+                stdout,
+                stderr,
+                terminal,
+            );
+            err.exit_code()
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch_command<B: EngineBackend + Sync, W: Write>(
+    command: Command,
+    backend: &B,
+    stdout: &mut W,
+    cancel: &CancelToken,
+    recorder: &Recorder,
+    terminal: Option<Terminal>,
+) -> Result<(), EngineError> {
+    match command {
         Command::KeyOperation(options) => key_commands::run(&options, stdout, cancel),
         Command::CaptureDrive {
             device,
@@ -115,17 +142,21 @@ fn execute<B: EngineBackend + Sync, W: Write, E: Write>(
         Command::Version => {
             let _ = writeln!(stdout, "uvrip {}", env!("CARGO_PKG_VERSION"));
             let _ = stdout.flush();
-            return 0;
+            Ok(())
         }
         Command::Drives { .. } => run_drives(backend, stdout, terminal),
         Command::Scan {
             device,
             mock_titles,
+            allow_non_lan,
             ..
         } => run_scan(
             backend,
             &device,
-            &ScanOptions { mock_titles },
+            &ScanOptions {
+                mock_titles,
+                allow_non_lan,
+            },
             cancel,
             recorder,
             stdout,
@@ -136,6 +167,7 @@ fn execute<B: EngineBackend + Sync, W: Write, E: Write>(
             title,
             output,
             keydb,
+            cppm_keys,
             playlist,
             expected_selection,
             audio,
@@ -144,6 +176,22 @@ fn execute<B: EngineBackend + Sync, W: Write, E: Write>(
             audio_pids,
             subtitle_pids,
             read_profile,
+            video,
+            audio_format,
+            split_chapters,
+            album_title,
+            artist,
+            sacd_area,
+            pcm_rate,
+            dsd_cutoff,
+            dsd_gain,
+            allow_non_lan,
+            read_offset,
+            secure,
+            use_c2,
+            deemphasize,
+            decode_hdcd,
+            write_cue,
             ..
         } => resolve_rip_read_profile(read_profile).and_then(|resolved_profile| {
             let request = RipRequest {
@@ -151,35 +199,39 @@ fn execute<B: EngineBackend + Sync, W: Write, E: Write>(
                 title_index: title,
                 output_dir: output,
                 keydb,
+                cppm_keys,
                 playlist,
                 expected_selection,
                 track_policy: TrackSelectionPolicy::from_flags(audio, subtitles, &languages),
                 audio_pids,
                 subtitle_pids,
                 read_profile: resolved_profile,
+                video_mode: video,
+                audio_format,
+                split_chapters,
+                album_title,
+                artist,
+                sacd_area,
+                pcm_rate,
+                dsd_cutoff,
+                dsd_gain,
+                allow_non_lan,
+                read_offset,
+                secure,
+                use_c2,
+                deemphasize,
+                decode_hdcd,
+                write_cue,
             };
             run_rip(backend, &request, cancel, recorder, stdout, terminal)
         }),
-        Command::Compatibility { device, .. } => {
-            run_compatibility(backend, &device, stdout, terminal)
-        }
+        Command::Compatibility {
+            device,
+            allow_non_lan,
+            ..
+        } => run_compatibility(backend, &device, allow_non_lan, stdout, terminal),
         Command::Eject { json, device } => run_eject(&device, json, stdout),
         Command::VerifyMkv { json, path } => run_verify_mkv(&path, json, stdout, terminal),
-    };
-
-    match result {
-        Ok(()) => 0,
-        Err(err) => {
-            report_failure(
-                &err,
-                is_ndjson && terminal.is_none(),
-                recorder,
-                stdout,
-                stderr,
-                terminal,
-            );
-            err.exit_code()
-        }
     }
 }
 
@@ -442,6 +494,8 @@ fn run_scan<B: EngineBackend, W: Write>(
     frame.supports_playlist = !output.selection_ids.is_empty();
     frame.selection_ids = output.selection_ids;
     frame.tracks = output.tracks;
+    frame.disc_type = output.disc_type;
+    frame.album = output.album;
     writer.write_frame(&frame)?;
     Ok(())
 }
@@ -481,24 +535,27 @@ fn run_rip<B: EngineBackend + Sync, W: Write>(
     terminal: Option<Terminal>,
 ) -> Result<(), EngineError> {
     if let Some(t) = terminal {
-        let path = t.progress(stdout, recorder, |progress| {
-            backend.rip(request, cancel, progress)
+        let rip_output = t.progress(stdout, recorder, |progress| {
+            backend.rip_detailed(request, cancel, progress)
         })?;
         let simulated = local_backend::should_use_mock_for_device(&request.device, None);
-        return terminal::print(stdout, &display::rip(&path, t.color, t.width, simulated));
+        return terminal::print(
+            stdout,
+            &display::rip_detailed(&rip_output, t.color, t.width, simulated),
+        );
     }
     let mut writer = NdjsonWriter::new(stdout);
-    let output_path = if recorder.streams_frames() {
+    let rip_output = if recorder.streams_frames() {
         stream_rip(backend, request, cancel, recorder, &mut writer)?
     } else {
-        backend.rip(request, cancel, &mut |frame| {
+        backend.rip_detailed(request, cancel, &mut |frame| {
             recorder.note_progress(&frame);
             writer.write_frame(&frame).map(|_| ())
         })?
     };
     write_log_frames(&mut writer, recorder)?;
     writer.write_frame(
-        &RipResultFrame::new(output_path.to_string_lossy()).with_read_profile(request.read_profile),
+        &RipResultFrame::from_rip_output(&rip_output).with_read_profile(request.read_profile),
     )?;
     Ok(())
 }
@@ -511,7 +568,7 @@ fn stream_rip<B: EngineBackend + Sync, W: Write>(
     cancel: &CancelToken,
     recorder: &Recorder,
     writer: &mut NdjsonWriter<W>,
-) -> Result<std::path::PathBuf, EngineError> {
+) -> Result<RipOutput, EngineError> {
     use std::sync::mpsc::{sync_channel, RecvTimeoutError};
     let sink = uvrip_diag::current();
     std::thread::scope(|scope| {
@@ -519,7 +576,7 @@ fn stream_rip<B: EngineBackend + Sync, W: Write>(
         let (ack, written) = sync_channel(0);
         let worker = scope.spawn(move || {
             let _guard = sink.map(uvrip_diag::install);
-            backend.rip(request, cancel, &mut |frame| {
+            backend.rip_detailed(request, cancel, &mut |frame| {
                 let closed = || ProtocolError::Io(std::io::ErrorKind::BrokenPipe.into());
                 tx.send(frame).map_err(|_| closed())?;
                 written.recv().map_err(|_| closed())?
@@ -553,10 +610,11 @@ fn stream_rip<B: EngineBackend + Sync, W: Write>(
 fn run_compatibility<B: EngineBackend, W: Write>(
     backend: &B,
     device: &str,
+    allow_non_lan: bool,
     stdout: &mut W,
     terminal: Option<Terminal>,
 ) -> Result<(), EngineError> {
-    let info = backend.compatibility(device)?;
+    let info = backend.compatibility_with_options(device, allow_non_lan)?;
     if let Some(t) = terminal {
         return terminal::print(stdout, &display::compatibility(&info, t.color, t.width));
     }
@@ -595,8 +653,17 @@ fn run_verify_mkv<W: Write>(
     stdout: &mut W,
     terminal: Option<Terminal>,
 ) -> Result<(), EngineError> {
-    let report = uvrip_mkv_verify::verify_mkv_file(path)
-        .map_err(|err| EngineError::ReadError(err.to_string()))?;
+    let report = match uvrip_mkv_verify::verify_mkv_file(path) {
+        Ok(report) => report,
+        Err(err) => {
+            let err = EngineError::ReadError(err.to_string());
+            if json && terminal.is_none() {
+                let mut writer = NdjsonWriter::new(&mut *stdout);
+                let _ = writer.write_frame(&ErrorFrame::from_engine_error(&err));
+            }
+            return Err(err);
+        }
+    };
     if let Some(t) = terminal {
         terminal::print(stdout, &display::verify(path, &report, t.color, t.width))?;
     } else if json {

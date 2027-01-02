@@ -194,6 +194,156 @@ impl FromStr for SubtitleMode {
     }
 }
 
+/// Video track retention policy for ripping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoMode {
+    #[default]
+    All,
+    None,
+}
+
+impl VideoMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::None => "none",
+        }
+    }
+}
+
+impl fmt::Display for VideoMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for VideoMode {
+    type Err = ParseModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "none" => Ok(Self::None),
+            _ => Err(ParseModeError {
+                kind: "video mode",
+                value: s.to_string(),
+                expected: "all or none",
+            }),
+        }
+    }
+}
+
+/// Output container and encoding format for audio-only rips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioOutputFormat {
+    Mka,
+    Flac,
+    Wav,
+    M4a,
+    Dsf,
+    Dff,
+    Iso,
+}
+
+impl AudioOutputFormat {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mka => "mka",
+            Self::Flac => "flac",
+            Self::Wav => "wav",
+            Self::M4a => "m4a",
+            Self::Dsf => "dsf",
+            Self::Dff => "dff",
+            Self::Iso => "iso",
+        }
+    }
+
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for AudioOutputFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AudioOutputFormat {
+    type Err = ParseModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mka" => Ok(Self::Mka),
+            "flac" => Ok(Self::Flac),
+            "wav" => Ok(Self::Wav),
+            "m4a" => Ok(Self::M4a),
+            "dsf" => Ok(Self::Dsf),
+            "dff" => Ok(Self::Dff),
+            "iso" => Ok(Self::Iso),
+            _ => Err(ParseModeError {
+                kind: "audio format",
+                value: s.to_string(),
+                expected: "mka, flac, wav, m4a, dsf, dff, or iso",
+            }),
+        }
+    }
+}
+
+/// Classified optical disc media type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscType {
+    Bdmv,
+    BdAudio,
+    Dvda,
+    Sacd,
+    Cdda,
+}
+
+impl DiscType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bdmv => "bdmv",
+            Self::BdAudio => "bd_audio",
+            Self::Dvda => "dvda",
+            Self::Sacd => "sacd",
+            Self::Cdda => "cdda",
+        }
+    }
+}
+
+impl fmt::Display for DiscType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DiscType {
+    type Err = ParseModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bdmv" => Ok(Self::Bdmv),
+            "bd_audio" => Ok(Self::BdAudio),
+            "dvda" => Ok(Self::Dvda),
+            "sacd" => Ok(Self::Sacd),
+            "cdda" => Ok(Self::Cdda),
+            _ => Err(ParseModeError {
+                kind: "disc type",
+                value: s.to_string(),
+                expected: "bdmv, bd_audio, cdda, dvda, or sacd",
+            }),
+        }
+    }
+}
+
 /// Lightweight metadata describing an audio or subtitle track candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TrackDescriptor {
@@ -337,5 +487,91 @@ impl TrackSelectionPolicy {
                 .map(|track| track.index)
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_mode_parses_formats_and_roundtrips_json() {
+        assert_eq!(VideoMode::default(), VideoMode::All);
+        assert_eq!(VideoMode::from_str("all").unwrap(), VideoMode::All);
+        assert_eq!(VideoMode::from_str(" NONE ").unwrap(), VideoMode::None);
+        assert_eq!(VideoMode::All.to_string(), "all");
+        assert_eq!(VideoMode::None.as_str(), "none");
+        assert_eq!(serde_json::to_string(&VideoMode::All).unwrap(), "\"all\"");
+        assert_eq!(serde_json::to_string(&VideoMode::None).unwrap(), "\"none\"");
+        assert_eq!(
+            serde_json::from_str::<VideoMode>("\"none\"").unwrap(),
+            VideoMode::None
+        );
+        let err = VideoMode::from_str("partial").unwrap_err();
+        assert!(err.to_string().contains("video mode"));
+    }
+
+    #[test]
+    fn audio_output_format_parses_extensions_and_roundtrips_json() {
+        for (raw, expected, ext) in [
+            ("mka", AudioOutputFormat::Mka, "mka"),
+            ("FLAC", AudioOutputFormat::Flac, "flac"),
+            (" wav ", AudioOutputFormat::Wav, "wav"),
+            ("M4a", AudioOutputFormat::M4a, "m4a"),
+            ("dsf", AudioOutputFormat::Dsf, "dsf"),
+            ("DFF", AudioOutputFormat::Dff, "dff"),
+            ("iso", AudioOutputFormat::Iso, "iso"),
+        ] {
+            let parsed = AudioOutputFormat::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), ext);
+            assert_eq!(parsed.extension(), ext);
+            assert_eq!(parsed.to_string(), ext);
+            let json = serde_json::to_string(&parsed).unwrap();
+            assert_eq!(json, format!("\"{ext}\""));
+            assert_eq!(
+                serde_json::from_str::<AudioOutputFormat>(&json).unwrap(),
+                expected
+            );
+        }
+        let err = AudioOutputFormat::from_str("mp3").unwrap_err();
+        assert!(err.to_string().contains("audio format"));
+    }
+
+    #[test]
+    fn disc_type_uses_snake_case_wire_representation() {
+        assert_eq!(serde_json::to_string(&DiscType::Bdmv).unwrap(), "\"bdmv\"");
+        assert_eq!(
+            serde_json::to_string(&DiscType::BdAudio).unwrap(),
+            "\"bd_audio\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DiscType>("\"bd_audio\"").unwrap(),
+            DiscType::BdAudio
+        );
+        assert_eq!(
+            serde_json::from_str::<DiscType>("\"bdmv\"").unwrap(),
+            DiscType::Bdmv
+        );
+        assert_eq!(serde_json::to_string(&DiscType::Dvda).unwrap(), "\"dvda\"");
+        assert_eq!(
+            serde_json::from_str::<DiscType>("\"dvda\"").unwrap(),
+            DiscType::Dvda
+        );
+        assert_eq!(DiscType::from_str(" DVDA ").unwrap(), DiscType::Dvda);
+        assert_eq!(serde_json::to_string(&DiscType::Sacd).unwrap(), "\"sacd\"");
+        assert_eq!(
+            serde_json::from_str::<DiscType>("\"sacd\"").unwrap(),
+            DiscType::Sacd
+        );
+        assert_eq!(DiscType::from_str("BD_AUDIO").unwrap(), DiscType::BdAudio);
+        assert_eq!(DiscType::from_str("SACD").unwrap(), DiscType::Sacd);
+        assert_eq!(serde_json::to_string(&DiscType::Cdda).unwrap(), "\"cdda\"");
+        assert_eq!(
+            serde_json::from_str::<DiscType>("\"cdda\"").unwrap(),
+            DiscType::Cdda
+        );
+        assert_eq!(DiscType::from_str("CDDA").unwrap(), DiscType::Cdda);
+        assert!(DiscType::from_str("dvd").is_err());
     }
 }

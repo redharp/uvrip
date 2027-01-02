@@ -5,8 +5,8 @@
 <h1 align="center">UVRIP</h1>
 
 <p align="center">
-  <strong>Blu-ray to MKV in two commands.</strong><br>
-  Pure Rust, zero re-encode. Reads the drive itself, keeps the original streams, and speaks NDJSON to your scripts.
+  <strong>Blu-ray and audio discs, lossless in two commands.</strong><br>
+  Pure Rust, zero re-encode. Saves Blu-ray to MKV, extracts Pure Audio Blu-ray, Audio CD, SACD and DVD-Audio, and speaks NDJSON to your scripts.
 </p>
 
 <p align="center">
@@ -20,13 +20,15 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#try-it-without-a-disc">Demo</a> ·
   <a href="#choose-your-tracks">Tracks</a> ·
+  <a href="#audio-discs">Audio discs</a> ·
   <a href="#use-it-in-a-script">Scripts</a> ·
   <a href="#talk-to-the-drive">Drives</a> ·
   <a href="#use-uvrip-with-trevbot">trev.bot</a> ·
   <a href="engine/README.md">Engine guide</a>
 </p>
 
-- **Lossless by construction.** Video, audio and subtitles go into Matroska untouched. Nothing is re-encoded.
+- **Lossless by construction.** Video, audio and subtitles go into Matroska untouched, and audio discs extract directly to FLAC, WAV, MKA, M4A, DSF or DFF. Nothing is lossily re-encoded.
+- **Blu-ray and optical audio.** Handles Blu-ray and 4K UHD (`BDMV/` and UDF images) alongside Pure Audio Blu-ray, Red Book Audio CD (CD-DA), SACD (local ISO/disc or `sacd://` LAN server), and DVD-Audio (`AUDIO_TS` with LPCM and clean-room MLP).
 - **Talks to the drive.** Native SCSI pass-through on Windows, Linux and macOS, with block retries, bad-sector isolation, speed stepping and a two-minute reconnect window if the drive drops out.
 - **Quick on its feet.** Demux, mux and verify run at [708 MiB/s](engine/PERFORMANCE.md) on a synthetic workload, so the drive sets the pace.
 - **Built for pipes.** Tables in a terminal, versioned NDJSON in a pipe, stable error and exit codes either way.
@@ -61,10 +63,10 @@ Download a build above, extract it, and open a terminal in that folder. Scan, pi
 
 <sub>macOS builds are unsigned CLI binaries; clear Gatekeeper quarantine (`xattr -dr com.apple.quarantine ./uvrip`) or [build from source](engine/README.md#macos).</sub>
 
-Your movie lands in **`./rips/title_00.mkv`** with every audio and subtitle track. Not sure of the device? `uvrip drives` lists them. `--device` also takes a folder containing `BDMV/` or a UDF disc image, and on macOS a mounted `/Volumes/...` path or the `ioreg:` ID from `drives`.
+Your movie lands in **`./rips/title_00.mkv`** with every audio and subtitle track. Not sure of the device? `uvrip drives` lists them. `--device` also takes a folder containing `BDMV/` or `AUDIO_TS/`, a UDF or SACD disc image, a `sacd://host[:port]` LAN server, and on macOS a mounted `/Volumes/...` path or the `ioreg:` ID from `drives`.
 
 > [!NOTE]
-> Protected discs need your own [local keys](engine/README.md#local-keys); UVRIP ships none. A protected rip [prepares supported LG and Pioneer drives](engine/README.md#drive-preparation) on its own. On a Mac, direct reads can unmount the disc ([details](engine/README.md#macos)).
+> Protected discs need your own [local keys](engine/README.md#local-keys) (`KEYDB.cfg` for AACS or a CPPM key file for protected DVD-Audio); UVRIP ships none. A protected rip [prepares supported LG and Pioneer drives](engine/README.md#drive-preparation) on its own. On a Mac, direct reads can unmount the disc ([details](engine/README.md#macos)).
 
 ## Try it without a disc
 
@@ -99,6 +101,30 @@ uvrip rip --device ./movie.iso --title 0 --output ./extras \
 ```
 
 Every track option: `uvrip help rip`.
+
+## Audio discs
+
+UVRIP extracts lossless audio from four optical disc formats in pure Rust:
+
+- **Pure Audio Blu-ray** (`--audio-only`, `--audio-format flac|wav|mka|m4a`, `--split-chapters`): extracts LPCM, TrueHD, DTS-HD or PCM tracks with per-track DR/loudness reporting.
+- **Audio CD / CD-DA** (`--secure`, `--c2`, `--read-offset`, `--decode-hdcd`, `--deemphasize`, `--cue`): multi-pass secure ripping with cache defeat, C2 error pointers, CD-TEXT, AccurateRip/CTDB digests and `.cue`/`.log` output.
+- **SACD** (local ISO/disc or `sacd://host[:port]`, `--sacd-area stereo|multichannel`): native DSD (`--audio-format dsf|dff|iso`) or DSD-to-PCM (`flac|wav|m4a` with `--pcm-rate 44100|88200|176400`, `--dsd-cutoff`, `--dsd-gain`). Use `--allow-non-lan` only when intentionally connecting outside private LAN ranges.
+- **DVD-Audio (`AUDIO_TS`)**: packed LPCM and clean-room MLP lossless decoding (`flac|wav|mka|m4a`), with optional bring-your-own CPPM keys via `--cppm-keys` or `UVRIP_CPPM_KEYS`.
+
+```sh
+# Pure Audio Blu-ray chapters to FLAC
+uvrip rip --device /dev/sr0 --title 0 --output ./album --audio-format flac --split-chapters
+
+# Audio CD with secure extraction, C2 checks and HDCD decoding
+uvrip rip --device /dev/sr0 --title 0 --output ./cd --audio-format flac --secure --c2 --decode-hdcd
+
+# SACD stereo area from a LAN server to 88.2 kHz FLAC
+uvrip scan --device sacd://192.168.1.50:2002
+uvrip rip --device sacd://192.168.1.50:2002 --title 0 --output ./sacd --sacd-area stereo --audio-format flac --pcm-rate 88200
+
+# DVD-Audio directory to FLAC (add --cppm-keys for protected discs)
+uvrip rip --device ./DVD_AUDIO --title 0 --output ./dvda --audio-format flac
+```
 
 ## Use it in a script
 
@@ -143,7 +169,7 @@ Building an app on top? The [NDJSON protocol](engine/README.md#ndjson-protocol) 
 uvrip verify-mkv ./rips/title_00.mkv
 ```
 
-Checks the Matroska structure; add `--json` for a machine-readable report. Play the tracks you care about to confirm they decode.
+Checks the Matroska structure of `.mkv` and `.mka` files; add `--json` for a machine-readable report. Play the tracks you care about to confirm they decode.
 
 ## Talk to the drive
 

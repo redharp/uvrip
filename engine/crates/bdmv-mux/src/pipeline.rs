@@ -15,7 +15,8 @@ use crate::dts::{DtsAccessUnit, DtsAssembler, DtsError};
 use crate::dv_stdl::{DvP7Config, DvStdlError, DvStdlInterleaver, NalFraming};
 use crate::eac3::{eac3_track_config, Eac3AccessUnit, Eac3Assembler, Eac3Error};
 use crate::ebml::{
-    AudioSettings, ChapterAtom, EditionEntry, TrackEntryConfig, TrackType, VideoSettings,
+    AudioSettings, ChapterAtom, EditionEntry, MatroskaTag, TrackEntryConfig, TrackType,
+    VideoSettings,
 };
 use crate::lpcm::{convert_bd_lpcm_packet, LpcmError, MATROSKA_CODEC_ID_PCM_LIT};
 use crate::mkv::{MatroskaMuxer, MkvError, MuxFinishReport, MuxerConfig};
@@ -115,6 +116,8 @@ pub enum PipelineError {
         #[source]
         source: std::io::Error,
     },
+    #[error("audio extraction error: {0}")]
+    AudioExtract(String),
 }
 
 /// Receives whole BDAV packets and clip byte progress.
@@ -486,7 +489,7 @@ impl BdmvSource for DirBdmvSource {
     }
 }
 
-fn strip_ext(name: &str, ext: &str) -> String {
+pub(crate) fn strip_ext(name: &str, ext: &str) -> String {
     let trimmed = name.trim();
     if trimmed.len() >= ext.len() && trimmed[trimmed.len() - ext.len()..].eq_ignore_ascii_case(ext)
     {
@@ -519,6 +522,12 @@ pub struct MuxPipelineOptions {
     /// Retain the specified MPLS stream PIDs. Dolby Vision EL is kept separately
     /// when required by a selected base layer and interleaving is enabled.
     pub retained_pids: Option<BTreeSet<u16>>,
+    /// Include video streams when `true` (default); set `false` for audio-only `.mka` output.
+    pub include_video: bool,
+    /// Optional Matroska `Info.Title` metadata.
+    pub title: Option<String>,
+    /// Optional Matroska `Tags` (`0x1254C367`) metadata entries.
+    pub tags: Vec<MatroskaTag>,
 }
 
 impl Default for MuxPipelineOptions {
@@ -533,6 +542,9 @@ impl Default for MuxPipelineOptions {
             dv_config: DvP7Config::default(),
             video_hvcc: Vec::new(),
             retained_pids: None,
+            include_video: true,
+            title: None,
+            tags: Vec::new(),
         }
     }
 }
@@ -787,26 +799,30 @@ fn mux_playlist<S: BdmvSource, W: Write + Seek>(
     }
 
     let (mut ordered_streams, has_in_mux_dv_el) = collect_playlist_streams(&playlist);
+    if !options.include_video {
+        ordered_streams.retain(|stream| !is_video_stream(stream));
+    }
     if let Some(pids) = &options.retained_pids {
         ordered_streams.retain(|stream| pids.contains(&stream.pid));
     }
-    let (has_dv_subpath, has_dv_el) = (
-        playlist
+    let has_dv_subpath = options.include_video
+        && playlist
             .sub_paths
             .iter()
-            .any(|sp| sp.sub_path_type == SUB_PATH_TYPE_DV_EL),
-        options.interleave_dv_stdl
-            && ordered_streams
-                .iter()
-                .any(|s| s.pid != PID_DV_EL && s.coding_type == CODING_HEVC),
-    );
-    let has_dv_el = has_dv_el && (has_dv_subpath || has_in_mux_dv_el);
+            .any(|sp| sp.sub_path_type == SUB_PATH_TYPE_DV_EL);
+    let has_dv_el = options.include_video
+        && options.interleave_dv_stdl
+        && ordered_streams
+            .iter()
+            .any(|s| s.pid != PID_DV_EL && s.coding_type == CODING_HEVC)
+        && (has_dv_subpath || has_in_mux_dv_el);
     let dv_base_pid = playlist
         .play_items
         .iter()
         .flat_map(|item| &item.stn.primary_video)
         .find(|stream| {
-            stream.coding_type == CODING_HEVC
+            options.include_video
+                && stream.coding_type == CODING_HEVC
                 && stream.pid != PID_DV_EL
                 && options
                     .retained_pids
@@ -818,9 +834,17 @@ fn mux_playlist<S: BdmvSource, W: Write + Seek>(
     let required_pids: BTreeSet<_> = playlist
         .play_items
         .iter()
-        .flat_map(|item| item.stn.primary_video.iter().chain(&item.stn.primary_audio))
+        .flat_map(|item| {
+            let video = if options.include_video {
+                item.stn.primary_video.as_slice()
+            } else {
+                &[]
+            };
+            video.iter().chain(&item.stn.primary_audio)
+        })
         .filter(|stream| {
             stream.pid != PID_DV_EL
+                && (options.include_video || !is_video_stream(stream))
                 && options
                     .retained_pids
                     .as_ref()
@@ -1559,7 +1583,10 @@ impl<W: Write + Seek> MuxState<'_, W> {
         {
             audio.sampling_frequency = f64::from(conv.header.sampling_frequency_hz);
             audio.channels = u64::from(conv.header.channels);
-            audio.bit_depth = Some(u64::from(conv.header.bits_per_sample));
+            // Matroska `A_PCM/INT/LIT` BitDepth is wire sample storage width (16 for 16-bit,
+            // 24 for 20/24-bit left-aligned 3-byte samples); writing 20 causes FFmpeg/VLC/mpv
+            // to mis-decode the 3-byte stream as 16-bit PCM.
+            audio.bit_depth = Some((conv.header.bytes_per_sample * 8) as u64);
         }
         self.sink.counters.lpcm_packets_written += 1;
         self.sink.push(track_number, ts_ns, None, true, conv.pcm_le);
@@ -1874,6 +1901,8 @@ impl<W: Write + Seek> MuxState<'_, W> {
         let mut all_tracks = self.sink.regular_tracks.clone();
         all_tracks.extend(self.provisional_tracks.iter().cloned());
         let mut config = MuxerConfig::new(all_tracks);
+        config.info.title.clone_from(&self.options.title);
+        config.tags.clone_from(&self.options.tags);
         let chapter_timestamps = self.playlist.chapters();
         if !chapter_timestamps.is_empty() {
             let atoms = chapter_timestamps
@@ -1990,21 +2019,21 @@ fn fallback_hvcc_usable(options: &MuxPipelineOptions) -> bool {
     options.video_hvcc.len() >= 23 && options.video_hvcc[0] == 1 && options.video_hvcc[21] & 3 == 3
 }
 
-fn progress_between(start: u64, end: u64, done: u64, total: u64) -> u64 {
+pub(crate) fn progress_between(start: u64, end: u64, done: u64, total: u64) -> u64 {
     start + (end - start).saturating_mul(done.min(total)) / total.max(1)
 }
 
 #[derive(Clone, Copy)]
-struct DemuxClip<'a> {
-    name: &'a str,
-    index: usize,
-    connection: u8,
-    in_time: u32,
-    out_time: u32,
-    seek_pid: u16,
+pub(crate) struct DemuxClip<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) index: usize,
+    pub(crate) connection: u8,
+    pub(crate) in_time: u32,
+    pub(crate) out_time: u32,
+    pub(crate) seek_pid: u16,
 }
 
-fn demux_clip(
+pub(crate) fn demux_clip(
     source: &impl BdmvSource,
     clip: DemuxClip<'_>,
     pids: &[u16],
@@ -2074,7 +2103,7 @@ fn video_frame_duration_ns(format_byte: u8) -> Option<u64> {
     }
 }
 
-fn ac3_channels(mode_and_flags: u8) -> u64 {
+pub(crate) fn ac3_channels(mode_and_flags: u8) -> u64 {
     let mode = mode_and_flags >> 5;
     let mut lfe_shift = 4;
     if mode & 1 != 0 && mode != 1 {
@@ -2090,7 +2119,15 @@ fn ac3_channels(mode_and_flags: u8) -> u64 {
     channels + u64::from((mode_and_flags >> lfe_shift) & 1)
 }
 
-fn collect_playlist_streams(playlist: &MplsPlaylist) -> (Vec<StnStream>, bool) {
+pub(crate) const fn is_video_coding_type(coding_type: u8) -> bool {
+    matches!(coding_type, CODING_MPEG2 | CODING_AVC | CODING_HEVC)
+}
+
+fn is_video_stream(stream: &StnStream) -> bool {
+    stream.pid == PID_DV_EL || is_video_coding_type(stream.coding_type)
+}
+
+pub(crate) fn collect_playlist_streams(playlist: &MplsPlaylist) -> (Vec<StnStream>, bool) {
     let mut seen_pids: HashMap<u16, usize> = HashMap::new();
     let mut streams: Vec<StnStream> = Vec::new();
     let mut has_dv_el = false;
@@ -2127,7 +2164,7 @@ fn collect_playlist_streams(playlist: &MplsPlaylist) -> (Vec<StnStream>, bool) {
     (streams, has_dv_el)
 }
 
-fn compute_play_item_offsets_ns(playlist: &MplsPlaylist) -> Vec<u64> {
+pub(crate) fn compute_play_item_offsets_ns(playlist: &MplsPlaylist) -> Vec<u64> {
     let mut offsets = Vec::with_capacity(playlist.play_items.len());
     let mut acc_ticks = 0u64;
     for item in &playlist.play_items {
@@ -2138,7 +2175,7 @@ fn compute_play_item_offsets_ns(playlist: &MplsPlaylist) -> Vec<u64> {
     offsets
 }
 
-fn compute_packet_timestamp_ns(
+pub(crate) fn compute_packet_timestamp_ns(
     playlist: &MplsPlaylist,
     play_item_offsets_ns: &[u64],
     clip_index: usize,
@@ -2226,7 +2263,7 @@ fn enqueue_truehd_batch(
     }
 }
 
-fn bdmv_lang_to_bcp47(lang: Option<&str>) -> String {
+pub(crate) fn bdmv_lang_to_bcp47(lang: Option<&str>) -> String {
     match lang.map(str::trim) {
         Some("eng") => "en".to_owned(),
         Some("jpn") => "ja".to_owned(),

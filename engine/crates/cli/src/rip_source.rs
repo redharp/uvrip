@@ -2130,15 +2130,7 @@ mod tests {
             .unwrap();
         let req = RipRequest {
             device: "/dev/sr0".into(),
-            title_index: 0,
-            output_dir: PathBuf::new(),
-            keydb: None,
-            playlist: None,
-            expected_selection: None,
-            track_policy: uvrip_domain::TrackSelectionPolicy::default(),
-            audio_pids: None,
-            subtitle_pids: None,
-            read_profile: None,
+            ..RipRequest::default()
         };
         let cancel = CancelToken::new();
         let source = RipSource::open(&catalog, "00100.mpls", &req, &cancel, &job).unwrap();
@@ -2265,15 +2257,7 @@ mod tests {
             .unwrap();
         let req = RipRequest {
             device: "/dev/sr0".into(),
-            title_index: 0,
-            output_dir: PathBuf::new(),
-            keydb: None,
-            playlist: None,
-            expected_selection: None,
-            track_policy: uvrip_domain::TrackSelectionPolicy::default(),
-            audio_pids: None,
-            subtitle_pids: None,
-            read_profile: None,
+            ..RipRequest::default()
         };
 
         // Case 1: 2 bad zero-filled reads recover via seek-away retries.

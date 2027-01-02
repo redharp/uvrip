@@ -180,6 +180,8 @@ pub struct VerifyReport {
     pub timestamp_scale_ns: Option<u64>,
     pub tracks: Vec<TrackSummary>,
     pub issues: Vec<VerifyIssue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<(String, String)>,
 }
 
 impl VerifyReport {
@@ -259,6 +261,7 @@ fn verify_reader(input: impl Read + Seek) -> Result<VerifyReport, VerifyError> {
         timestamp_scale_ns: metadata.timestamp_scale_ns,
         tracks,
         issues,
+        tags: metadata.tags,
     })
 }
 

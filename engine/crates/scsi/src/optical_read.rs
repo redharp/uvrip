@@ -32,6 +32,44 @@ const SCSI_STATUS_CHECK_CONDITION: u8 = 0x02;
 const FUA_FLAG: u8 = 0x08;
 const SENSE_ILLEGAL_OPCODE: SenseCode = SenseCode::new(0x05, 0x20, 0x00);
 
+const READ_DISC_STRUCTURE_OPCODE: u8 = 0xAD;
+const REPORT_KEY_OPCODE: u8 = 0xA4;
+const SEND_KEY_OPCODE: u8 = 0xA3;
+const DISC_STRUCTURE_MEDIA_ID: u8 = 0x06;
+const DISC_STRUCTURE_MKB: u8 = 0x07;
+const KEY_FORMAT_AGID_CPPM: u8 = 0x00;
+const KEY_FORMAT_AGID_CPRM: u8 = 0x11;
+const KEY_FORMAT_INVALIDATE_AGID: u8 = 0x3F;
+const MAX_MKB_PACKS: u8 = 64;
+const MAX_MKB_PACK_BYTES: usize = crate::request::MAX_MKB_PACK_TRANSFER;
+
+const fn is_copy_protection_sense(sense: SenseCode) -> bool {
+    sense.key == 0x05 && sense.asc == 0x6F
+}
+
+/// Mockable MMC DVD-Audio CPPM structure and key reader.
+///
+/// Decouples CPPM Album Identifier (`READ DISC STRUCTURE` format `0x06`) and
+/// Media Key Block (`READ DISC STRUCTURE` format `0x07`) reads from concrete
+/// hardware transports without modifying existing Blu-ray/UHD sector paths.
+pub trait DvdaKeyTransport {
+    /// Reads the 64-bit (8-byte) DVD-Audio Media Identifier / Album Identifier
+    /// from `READ DISC STRUCTURE (0xAD)` format `0x06` (bytes `4..12`), acquiring
+    /// and releasing an MMC AGID when required by the drive.
+    fn read_dvda_media_id(&mut self) -> Result<[u8; 8], TransportError>;
+
+    /// Reads the 56-bit (7-byte) Media Identifier slice (`media_id[1..8]`) for
+    /// callers operating on 56-bit key-schedule inputs.
+    fn read_dvda_media_id_56(&mut self) -> Result<[u8; 7], TransportError> {
+        let id = self.read_dvda_media_id()?;
+        Ok([id[1], id[2], id[3], id[4], id[5], id[6], id[7]])
+    }
+
+    /// Reads the complete Media Key Block (MKB) via `READ DISC STRUCTURE (0xAD)`
+    /// format `0x07` across all available packs.
+    fn read_dvda_mkb(&mut self) -> Result<Vec<u8>, TransportError>;
+}
+
 const fn is_transient_not_ready(sense: SenseCode) -> bool {
     sense.key == 0x02 && sense.asc == 0x04 && matches!(sense.ascq, 0x00 | 0x01 | 0x07 | 0x08)
 }
@@ -69,6 +107,17 @@ impl ScsiOpticalTransport<NativeScsiDevice> {
     /// for recovery resets (anchored to `ioreg:<service_id>` on macOS).
     pub fn open(device: &str, command: ReadCommand) -> io::Result<Self> {
         let native = NativeScsiDevice::open(device, AccessMode::OpticalRead)?;
+        Self::from_native(native, device, command)
+    }
+
+    /// Wraps an already-open [`NativeScsiDevice`] (in [`AccessMode::OpticalRead`]),
+    /// captures its 28-byte INQUIRY identity and `READ CAPACITY(10)` sector count,
+    /// applies OS host-adapter transfer limits, and configures handle reopening.
+    pub fn from_native(
+        native: NativeScsiDevice,
+        device: &str,
+        command: ReadCommand,
+    ) -> io::Result<Self> {
         let limits = native.adapter_limits();
         let reopen_target = native
             .registry_selector()
@@ -183,7 +232,7 @@ impl<T: ScsiTransport> ScsiOpticalTransport<T> {
 }
 
 // Match the mounted reader's reset errors without treating a bad sector as a disconnect.
-fn command_error(error: &(dyn std::error::Error + 'static)) -> TransportError {
+pub(crate) fn command_error(error: &(dyn std::error::Error + 'static)) -> TransportError {
     if let Some(io_err) = error.downcast_ref::<io::Error>() {
         if let Some(code) = io_err.raw_os_error() {
             if cfg!(windows) && matches!(code, 21 | 55 | 433 | 1006 | 1110 | 1167) {
@@ -414,6 +463,275 @@ impl<T: ScsiTransport> OpticalReadTransport for ScsiOpticalTransport<T> {
     }
 }
 
+impl<T: ScsiTransport> ScsiOpticalTransport<T> {
+    /// Issues MMC `REPORT KEY (0xA4)` (key class `0x00`, DVD CSS/CPPM/CPRM).
+    pub fn report_key(
+        &mut self,
+        key_format: u8,
+        agid: u8,
+        lba: u32,
+        alloc_len: u16,
+    ) -> Result<Vec<u8>, TransportError> {
+        let lba_bytes = lba.to_be_bytes();
+        let len_bytes = alloc_len.to_be_bytes();
+        let cdb = [
+            REPORT_KEY_OPCODE,
+            0x00,
+            lba_bytes[0],
+            lba_bytes[1],
+            lba_bytes[2],
+            lba_bytes[3],
+            0x00,
+            0x00,
+            len_bytes[0],
+            len_bytes[1],
+            ((agid & 0x03) << 6) | (key_format & 0x3F),
+            0x00,
+        ];
+        let resp = self.execute(ScsiRequest {
+            cdb: &cdb,
+            transfer: DataTransfer::Read(usize::from(alloc_len)),
+            timeout: CONTROL_TIMEOUT,
+        })?;
+        Ok(resp.data)
+    }
+
+    /// Issues MMC `SEND KEY (0xA3)` (key class `0x00`, DVD CSS/CPPM/CPRM).
+    pub fn send_key(
+        &mut self,
+        key_format: u8,
+        agid: u8,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        let param_len = u16::try_from(payload.len()).map_err(|_| {
+            TransportError::Io(format!(
+                "SEND KEY payload length {} exceeds 16-bit CDB limit",
+                payload.len()
+            ))
+        })?;
+        let len_bytes = param_len.to_be_bytes();
+        let cdb = [
+            SEND_KEY_OPCODE,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            len_bytes[0],
+            len_bytes[1],
+            ((agid & 0x03) << 6) | (key_format & 0x3F),
+            0x00,
+        ];
+        self.execute(ScsiRequest {
+            cdb: &cdb,
+            transfer: DataTransfer::Write(payload),
+            timeout: CONTROL_TIMEOUT,
+        })?;
+        Ok(())
+    }
+
+    /// Releases an MMC Authentication Grant ID (AGID) via `REPORT KEY` format `0x3F`
+    /// (falling back to `SEND KEY` format `0x3F` if required by drive firmware).
+    pub fn invalidate_agid(&mut self, agid: u8) -> Result<(), TransportError> {
+        match self.report_key(KEY_FORMAT_INVALIDATE_AGID, agid, 0, 0) {
+            Ok(_) => Ok(()),
+            Err(TransportError::Sense(sense)) if sense.is_invalid_cdb_field() => {
+                self.send_key(KEY_FORMAT_INVALIDATE_AGID, agid, &[])
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Acquires an MMC AGID for DVD-Audio CPPM/CPRM (`REPORT KEY` format `0x00`,
+    /// falling back to `0x11`), invalidating stale AGIDs once if all slots are busy.
+    pub fn acquire_agid(&mut self) -> Result<u8, TransportError> {
+        for attempt in 0..2 {
+            let result = match self.report_key(KEY_FORMAT_AGID_CPPM, 0, 0, 8) {
+                Ok(data) => Ok(data),
+                Err(TransportError::Sense(sense)) if sense.is_invalid_cdb_field() => {
+                    self.report_key(KEY_FORMAT_AGID_CPRM, 0, 0, 8)
+                }
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(data) => {
+                    if data.len() < 8 {
+                        return Err(TransportError::Io(format!(
+                            "short REPORT KEY AGID response: {} bytes (expected 8)",
+                            data.len()
+                        )));
+                    }
+                    return Ok((data[7] >> 6) & 0x03);
+                }
+                Err(TransportError::Sense(sense))
+                    if attempt == 0 && is_copy_protection_sense(sense) =>
+                {
+                    for stale in 0..4u8 {
+                        let _ = self.invalidate_agid(stale);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(TransportError::Io(
+            "failed to acquire MMC AGID for DVD-Audio authentication".to_owned(),
+        ))
+    }
+
+    /// Reads the 8-byte DVD-Audio Media ID / Album Identifier using
+    /// `READ DISC STRUCTURE (0xAD)` format `0x06` with the supplied `agid`.
+    pub fn read_disc_structure_media_id(&mut self, agid: u8) -> Result<[u8; 8], TransportError> {
+        // MMC-5 format 0x06 returns 4-byte header + 8-byte Media ID + optional 8-byte MAC (20 B).
+        // Fall back to 12 B if a drive only supports header + 8-byte Media ID.
+        let resp = match self.read_disc_structure(DISC_STRUCTURE_MEDIA_ID, 0, agid, 20) {
+            Ok(data) => data,
+            Err(TransportError::Sense(sense)) if sense.is_invalid_cdb_field() => {
+                self.read_disc_structure(DISC_STRUCTURE_MEDIA_ID, 0, agid, 12)?
+            }
+            Err(err) => return Err(err),
+        };
+        if resp.len() < 12 {
+            return Err(TransportError::Io(format!(
+                "short READ DISC STRUCTURE (0x06) response: {} bytes (expected >= 12)",
+                resp.len()
+            )));
+        }
+        let mut media_id = [0u8; 8];
+        media_id.copy_from_slice(&resp[4..12]);
+        Ok(media_id)
+    }
+
+    /// Reads one pack (`0..total_packs`) of the DVD-Audio Media Key Block via
+    /// `READ DISC STRUCTURE (0xAD)` format `0x07`, returning `(total_packs, pack_payload)`.
+    pub fn read_disc_structure_mkb_pack(
+        &mut self,
+        pack: u8,
+        agid: u8,
+    ) -> Result<(u8, Vec<u8>), TransportError> {
+        let header = self.read_disc_structure(DISC_STRUCTURE_MKB, u32::from(pack), agid, 4)?;
+        if header.len() < 4 {
+            return Err(TransportError::Io(format!(
+                "short READ DISC STRUCTURE (0x07) header: {} bytes (expected 4)",
+                header.len()
+            )));
+        }
+        let data_len = usize::from(u16::from_be_bytes([header[0], header[1]]));
+        let total_packs = header[3];
+        if data_len < 2 {
+            return Err(TransportError::Io(format!(
+                "invalid MKB structure data length {data_len} in pack {pack}"
+            )));
+        }
+        let total_bytes = data_len.saturating_add(2);
+        if total_bytes > MAX_MKB_PACK_BYTES {
+            return Err(TransportError::Io(format!(
+                "MKB pack {pack} size {total_bytes} bytes exceeds {MAX_MKB_PACK_BYTES}-byte limit"
+            )));
+        }
+        let alloc_len = u16::try_from(total_bytes).map_err(|_| {
+            TransportError::Io(format!(
+                "MKB pack {pack} allocation length {total_bytes} exceeds u16"
+            ))
+        })?;
+        let full =
+            self.read_disc_structure(DISC_STRUCTURE_MKB, u32::from(pack), agid, alloc_len)?;
+        if full.len() < 4 {
+            return Err(TransportError::Io(format!(
+                "short READ DISC STRUCTURE (0x07) pack {pack} response: {} bytes",
+                full.len()
+            )));
+        }
+        let payload_len = (data_len - 2).min(full.len() - 4);
+        Ok((total_packs, full[4..4 + payload_len].to_vec()))
+    }
+
+    fn read_disc_structure(
+        &mut self,
+        format: u8,
+        address: u32,
+        agid: u8,
+        alloc_len: u16,
+    ) -> Result<Vec<u8>, TransportError> {
+        let addr_bytes = address.to_be_bytes();
+        let len_bytes = alloc_len.to_be_bytes();
+        let cdb = [
+            READ_DISC_STRUCTURE_OPCODE,
+            0x00, // DVD / HD DVD media type
+            addr_bytes[0],
+            addr_bytes[1],
+            addr_bytes[2],
+            addr_bytes[3],
+            0x00, // layer 0
+            format,
+            len_bytes[0],
+            len_bytes[1],
+            (agid & 0x03) << 6,
+            0x00,
+        ];
+        let resp = self.execute(ScsiRequest {
+            cdb: &cdb,
+            transfer: DataTransfer::Read(usize::from(alloc_len)),
+            timeout: CONTROL_TIMEOUT,
+        })?;
+        Ok(resp.data)
+    }
+}
+
+impl<T: ScsiTransport> DvdaKeyTransport for ScsiOpticalTransport<T> {
+    fn read_dvda_media_id(&mut self) -> Result<[u8; 8], TransportError> {
+        match self.read_disc_structure_media_id(0) {
+            Ok(id) => Ok(id),
+            Err(TransportError::Sense(sense)) if is_copy_protection_sense(sense) => {
+                let agid = self.acquire_agid()?;
+                let result = self.read_disc_structure_media_id(agid);
+                let _ = self.invalidate_agid(agid);
+                result
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn read_dvda_mkb(&mut self) -> Result<Vec<u8>, TransportError> {
+        let mut acquired_agid: Option<u8> = None;
+        let (total_packs, first_pack) = match self.read_disc_structure_mkb_pack(0, 0) {
+            Ok(pack) => pack,
+            Err(TransportError::Sense(sense)) if is_copy_protection_sense(sense) => {
+                let agid = self.acquire_agid()?;
+                acquired_agid = Some(agid);
+                match self.read_disc_structure_mkb_pack(0, agid) {
+                    Ok(pack) => pack,
+                    Err(err) => {
+                        let _ = self.invalidate_agid(agid);
+                        return Err(err);
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        };
+
+        let pack_count = total_packs.clamp(1, MAX_MKB_PACKS);
+        let agid = acquired_agid.unwrap_or(0);
+        let mut mkb = first_pack;
+        for pack in 1..pack_count {
+            match self.read_disc_structure_mkb_pack(pack, agid) {
+                Ok((_, data)) => mkb.extend_from_slice(&data),
+                Err(err) => {
+                    if let Some(id) = acquired_agid {
+                        let _ = self.invalidate_agid(id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(id) = acquired_agid {
+            let _ = self.invalidate_agid(id);
+        }
+        Ok(mkb)
+    }
+}
+
 fn io_error_with_context(context: &str, err: &(dyn std::error::Error + 'static)) -> io::Error {
     if let Some(io_err) = err.downcast_ref::<io::Error>() {
         return io::Error::new(io_err.kind(), format!("{context}: {io_err}"));
@@ -421,7 +739,7 @@ fn io_error_with_context(context: &str, err: &(dyn std::error::Error + 'static))
     io::Error::other(format!("{context}: {err}"))
 }
 
-fn query_inquiry<T: ScsiTransport>(transport: &mut T) -> io::Result<[u8; 28]> {
+pub(crate) fn query_inquiry<T: ScsiTransport>(transport: &mut T) -> io::Result<[u8; 28]> {
     let resp = transport
         .execute(ScsiRequest {
             cdb: &INQUIRY_36_CDB,
@@ -444,7 +762,7 @@ fn query_inquiry<T: ScsiTransport>(transport: &mut T) -> io::Result<[u8; 28]> {
     Ok(identity)
 }
 
-fn wait_ready<T: ScsiTransport>(
+pub(crate) fn wait_ready<T: ScsiTransport>(
     transport: &mut T,
     timeout: Duration,
     poll_interval: Duration,
@@ -583,7 +901,7 @@ fn decode_sense(sense: &[u8]) -> Option<SenseCode> {
     }
 }
 
-fn check_response(resp: &ScsiResponse) -> Result<(), TransportError> {
+pub(crate) fn check_response(resp: &ScsiResponse) -> Result<(), TransportError> {
     if resp.host_status != 0 {
         if matches!(resp.host_status, 0x01 | 0x05 | 0x08 | 0x0e | 0x0f) {
             return Err(TransportError::DriveLost(i32::from(resp.host_status)));
@@ -1394,5 +1712,186 @@ mod tests {
             recorded[3].cdb,
             vec![0xa8, 0x08, 0, 0, 0, 116, 0, 0, 0, 16, 0, 0]
         );
+    }
+
+    #[test]
+    fn optical_read_mode_allows_dvda_structure_and_auth_commands_only() {
+        // Regression: AccessMode::OpticalRead must allow READ DISC STRUCTURE (0xAD)
+        // formats 0x06/0x07, REPORT KEY (0xA4), and SEND KEY (0xA3) with exact lengths,
+        // while keeping AccessMode::ReadOnly restricted and rejecting unrelated formats.
+        let req = |cdb: &'static [u8], transfer| ScsiRequest {
+            cdb,
+            transfer,
+            timeout: Duration::from_secs(15),
+        };
+        let send_challenge = [0u8; 16];
+        let send_key2 = [0u8; 12];
+
+        let media_id = req(
+            &[0xad, 0x00, 0, 0, 0, 0, 0, 0x06, 0x00, 0x14, 0x40, 0],
+            DataTransfer::Read(20),
+        );
+        let mkb_pack = req(
+            &[0xad, 0x00, 0, 0, 0, 1, 0, 0x07, 0x80, 0x04, 0x00, 0],
+            DataTransfer::Read(32_772),
+        );
+        let report_agid = req(
+            &[0xa4, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x08, 0x00, 0],
+            DataTransfer::Read(8),
+        );
+        let send_chal = req(
+            &[0xa3, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x10, 0x41, 0],
+            DataTransfer::Write(&send_challenge),
+        );
+        let send_k2 = req(
+            &[0xa3, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x0c, 0x43, 0],
+            DataTransfer::Write(&send_key2),
+        );
+        let inv_agid = req(
+            &[0xa4, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x7f, 0],
+            DataTransfer::Read(0),
+        );
+
+        for allowed in [
+            &media_id,
+            &mkb_pack,
+            &report_agid,
+            &send_chal,
+            &send_k2,
+            &inv_agid,
+        ] {
+            validate_request(AccessMode::OpticalRead, allowed).unwrap();
+            PassThroughPacket::new(AccessMode::OpticalRead, allowed).unwrap();
+            assert_eq!(
+                validate_request(AccessMode::ReadOnly, allowed)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+
+        // Disallowed formats, mismatched lengths, or non-zero media type must fail.
+        for denied in [
+            // Format 0x05 (non-CPPM)
+            req(
+                &[0xad, 0x00, 0, 0, 0, 0, 0, 0x05, 0x00, 0x0c, 0x00, 0],
+                DataTransfer::Read(12),
+            ),
+            // Media type 0x01 (BD, not DVD)
+            req(
+                &[0xad, 0x01, 0, 0, 0, 0, 0, 0x06, 0x00, 0x0c, 0x00, 0],
+                DataTransfer::Read(12),
+            ),
+            // REPORT KEY wrong length for format 0x00
+            req(
+                &[0xa4, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x0c, 0x00, 0],
+                DataTransfer::Read(12),
+            ),
+            // SEND KEY unsupported format 0x04
+            req(
+                &[0xa3, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x0c, 0x04, 0],
+                DataTransfer::Write(&send_key2),
+            ),
+        ] {
+            assert_eq!(
+                validate_request(AccessMode::OpticalRead, &denied)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+
+        // Oversized MKB pack above 36 KiB must fail with InvalidInput.
+        let oversized_mkb = req(
+            &[0xad, 0x00, 0, 0, 0, 0, 0, 0x07, 0x90, 0x01, 0x00, 0],
+            DataTransfer::Read(36 * 1024 + 1),
+        );
+        assert_eq!(
+            validate_request(AccessMode::OpticalRead, &oversized_mkb)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn dvda_media_id_acquires_and_invalidates_agid_on_copy_protection_sense() {
+        // Regression: drives refusing unauthenticated format 0x06 with sense 0x05/0x6F
+        // must trigger AGID acquisition, retry with the AGID bits set, and release the AGID.
+        let inq = inquiry_payload(*b"PIONEER ", b"BD-RW   BDR-S13U", *b"1.02");
+        let cap = capacity_payload(2048);
+        let agid_resp = vec![0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]; // AGID = 2
+        let mut media_id_resp = vec![0x00, 0x12, 0x00, 0x00];
+        media_id_resp.extend_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]);
+        media_id_resp.extend_from_slice(&[0u8; 8]); // optional MAC
+
+        let mock = MockScsi::new([
+            good_response(inq),
+            good_response(cap),
+            // Initial format 0x06 (agid=0) rejected with copy protection failure (05/6F/03).
+            fixed_sense(0x70, 0x05, 0x6F, 0x03),
+            // REPORT KEY format 0x00 returns AGID 2.
+            good_response(agid_resp),
+            // Retried format 0x06 with AGID 2 succeeds.
+            good_response(media_id_resp),
+            // REPORT KEY format 0x3F invalidates AGID 2.
+            good_response(Vec::new()),
+        ]);
+
+        let mut transport =
+            ScsiOpticalTransport::from_transport(mock, ReadCommand::Read12).unwrap();
+        let media_id = transport.read_dvda_media_id().unwrap();
+        assert_eq!(media_id, [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]);
+
+        let recorded = &transport.transport.as_ref().unwrap().recorded;
+        assert_eq!(recorded.len(), 6);
+        assert_eq!(
+            recorded[2].cdb,
+            vec![0xad, 0x00, 0, 0, 0, 0, 0, 0x06, 0x00, 0x14, 0x00, 0]
+        );
+        assert_eq!(
+            recorded[3].cdb,
+            vec![0xa4, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x08, 0x00, 0]
+        );
+        assert_eq!(
+            recorded[4].cdb,
+            vec![0xad, 0x00, 0, 0, 0, 0, 0, 0x06, 0x00, 0x14, 0x80, 0]
+        );
+        assert_eq!(
+            recorded[5].cdb,
+            vec![0xa4, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0xbf, 0]
+        );
+    }
+
+    #[test]
+    fn dvda_mkb_concatenates_multiple_packs_from_format_07() {
+        // Regression: multi-pack format 0x07 MKBs must probe each pack length and concatenate
+        // all packs 0..total_packs in exact order.
+        let inq = inquiry_payload(*b"PIONEER ", b"BD-RW   BDR-S13U", *b"1.02");
+        let cap = capacity_payload(2048);
+        let pack0_payload = vec![0xAA; 16];
+        let pack1_payload = vec![0xBB; 12];
+        let hdr0 = vec![0x00, 18, 0x00, 0x02]; // data_len=18 (2+16), total_packs=2
+        let mut full0 = hdr0.clone();
+        full0.extend_from_slice(&pack0_payload);
+        let hdr1 = vec![0x00, 14, 0x00, 0x02]; // data_len=14 (2+12), total_packs=2
+        let mut full1 = hdr1.clone();
+        full1.extend_from_slice(&pack1_payload);
+
+        let mock = MockScsi::new([
+            good_response(inq),
+            good_response(cap),
+            good_response(hdr0),
+            good_response(full0),
+            good_response(hdr1),
+            good_response(full1),
+        ]);
+
+        let mut transport =
+            ScsiOpticalTransport::from_transport(mock, ReadCommand::Read12).unwrap();
+        let mkb = transport.read_dvda_mkb().unwrap();
+        let mut expected = pack0_payload;
+        expected.extend_from_slice(&pack1_payload);
+        assert_eq!(mkb, expected);
     }
 }

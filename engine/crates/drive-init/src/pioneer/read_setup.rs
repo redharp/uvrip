@@ -230,6 +230,31 @@ fn select_read_payload<'a, T: ScsiTransport>(
         .map_err(|e| PioneerReadError::Failed(e.to_string()))
 }
 
+/// Verifies that an already-active session is running the expected bundled
+/// resident without issuing speed switches, warm uploads, `disc_operation`, or
+/// refresh reads.
+pub(super) fn verify_active_resident<T: ScsiTransport>(
+    t: &mut T,
+    verified_id: Option<&str>,
+    runtime: &PreparedCatalogPayloads,
+    cancel: &AtomicBool,
+) -> Result<(), PioneerReadError> {
+    verify_catalog_identity(t, verified_id, runtime, cancel)?;
+    let state = command(
+        t,
+        cancel,
+        "state_check",
+        &runtime.entry().protocol.state_cdb,
+        DataTransfer::Read(runtime.entry().protocol.state_len()),
+    )
+    .map_err(|e| e.error)?;
+    if !runtime.entry().protocol.state_matches(&state) {
+        return Err(PioneerReadError::Failed("runtime is not active".into()));
+    }
+    let _ = select_read_payload(t, runtime, &state, cancel)?;
+    Ok(())
+}
+
 /// Repeat after a media change on the same session. The caller interprets
 /// [`DiscOperation::Failed`] based on the drive state. Never retry an
 /// uncertain command. Subsequent reads must bypass stale OS file caches.
@@ -914,6 +939,58 @@ mod tests {
             transport.sent[1],
             [0x3c, 0x02, 0x93, 0x3c, 0x4e, 0x10, 0, 0, 112, 0]
         );
+    }
+
+    #[test]
+    fn verify_active_resident_confirms_ud04_resident_without_warm_upload_or_speed_commands() {
+        // Regression: on an already-active bdr-ud04-1.14-bdef6e7a (Slimtype EB1 / BDR-UD04),
+        // reconnect verification must confirm our bundled resident descriptor with read-only
+        // state check only (zero MODE SELECT, zero 3C 02 77 12, zero SET CD SPEED, zero FUA).
+        let runtime = crate::pioneer::catalog::bundled("bdr-ud04-1.14-bdef6e7a").unwrap();
+        let mut active_state = vec![0u8; 16];
+        active_state[..4].copy_from_slice(&0x00dc_4f00_u32.to_be_bytes());
+        let mut ok_transport = ScriptedTransport::new(vec![Ok(good(active_state, 16))]);
+        verify_active_resident(
+            &mut ok_transport,
+            Some(runtime.entry().id),
+            &runtime,
+            &AtomicBool::new(false),
+        )
+        .expect("matching UD04 resident must verify");
+        assert_eq!(
+            ok_transport.sent,
+            [runtime.entry().protocol.state_cdb.to_vec()]
+        );
+
+        // Foreign resident must be rejected before any write.
+        let mut foreign_state = vec![0u8; 16];
+        foreign_state[..4].copy_from_slice(&0x00dc_4f1e_u32.to_be_bytes());
+        let mut foreign_transport = ScriptedTransport::new(vec![Ok(good(foreign_state, 16))]);
+        let err = verify_active_resident(
+            &mut foreign_transport,
+            Some(runtime.entry().id),
+            &runtime,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("power-cycle"), "{err}");
+        assert_eq!(
+            foreign_transport.sent,
+            [runtime.entry().protocol.state_cdb.to_vec()]
+        );
+
+        // Inactive stock ROM state (byte 1 == 0x5b) must fail as inactive.
+        let mut stock_state = vec![0u8; 16];
+        stock_state[..4].copy_from_slice(&0x005b_754a_u32.to_be_bytes());
+        let mut stock_transport = ScriptedTransport::new(vec![Ok(good(stock_state, 16))]);
+        let err = verify_active_resident(
+            &mut stock_transport,
+            Some(runtime.entry().id),
+            &runtime,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not active"), "{err}");
     }
 
     #[test]

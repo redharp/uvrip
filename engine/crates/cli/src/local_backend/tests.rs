@@ -2,7 +2,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvrip_bdmv_mux::mpls::{CONNECTION_NON_SEAMLESS, CONNECTION_SEAMLESS, SUB_PATH_TYPE_DV_EL};
 use uvrip_bdmv_mux::pipeline::CODING_HEVC;
-use uvrip_domain::TrackSelectionPolicy;
 use uvrip_playlist::{
     encode_index_bdmv, encode_movie_object_bdmv, BdmvVersion, HdmvCommand, IndexBdmv,
     IndexObjectRef, IndexTitleEntry, MovieObject, MovieObjectBdmv,
@@ -325,13 +324,9 @@ fn scanned_rip_preflight_reads_only_the_chosen_playlist_and_rechecks_size() {
         device: disc.path().to_string_lossy().into_owned(),
         title_index: selected.index,
         output_dir: disc.path().join("out"),
-        keydb: None,
         playlist: Some(selected.playlist.clone()),
         expected_selection: Some(scan.selection_ids[&selected.index].clone()),
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
-        read_profile: None,
+        ..RipRequest::default()
     };
     fs::write(
         disc.path().join("BDMV/STREAM/00001.m2ts"),
@@ -361,13 +356,7 @@ fn rip_enforces_drive_lease_and_unlinks_partial_on_mux_error() {
         device: disc.path().to_string_lossy().into_owned(),
         title_index: 0,
         output_dir: out.path().to_path_buf(),
-        keydb: None,
-        playlist: None,
-        expected_selection: None,
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
-        read_profile: None,
+        ..RipRequest::default()
     };
     let cancel = CancelToken::new();
     let mut noop_progress = |_frame: ProgressFrame| Ok(());
@@ -421,13 +410,7 @@ fn rip_capacity_preflight_allows_non_el_1x_without_requiring_scratch_space() {
         device: disc.path().to_string_lossy().into_owned(),
         title_index: 0,
         output_dir: nonexistent_out.clone(),
-        keydb: None,
-        playlist: None,
-        expected_selection: None,
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
-        read_profile: None,
+        ..RipRequest::default()
     };
     let cancel = CancelToken::new();
     let mut noop = |_frame: ProgressFrame| Ok(());
@@ -527,13 +510,7 @@ fn rip_capacity_preflight_rejects_same_volume_low_space_and_accepts_separate_vol
         device: dv_disc.path().to_string_lossy().into_owned(),
         title_index: 0,
         output_dir: dv_out.clone(),
-        keydb: None,
-        playlist: None,
-        expected_selection: None,
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
-        read_profile: None,
+        ..RipRequest::default()
     };
     let same_vol_tight = RipStorageConfig {
         scratch_dir: Some(&dv_out),
@@ -620,13 +597,7 @@ fn rip_capacity_preflight_rejects_tight_scratch_volume_and_copy_fallback_extra_h
         device: disc.path().to_string_lossy().into_owned(),
         title_index: 0,
         output_dir: out_dir.path().to_path_buf(),
-        keydb: None,
-        playlist: None,
-        expected_selection: None,
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
-        read_profile: None,
+        ..RipRequest::default()
     };
     let coordinator = RipCoordinator::with_config(
         DriveLeaseRegistry::new(),
@@ -1417,13 +1388,9 @@ fn unmounted_rip_source_decrypts_aacs_unit_and_matches_scan_selection_id() {
         device: "/dev/sr0".to_owned(),
         title_index: 0,
         output_dir: temp.path().to_path_buf(),
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
-        playlist: None,
         expected_selection: Some(scanned_selection),
         keydb: Some(keydb_path),
-        read_profile: None,
+        ..RipRequest::default()
     };
     let rip_source =
         RipSource::open(&catalog, "00100.mpls", &request, &cancel, &job).expect("open RipSource");
@@ -1585,13 +1552,10 @@ fn standard_profile_checks_the_mounted_selection_before_opening_the_transport() 
         device: "Z:".to_owned(),
         title_index: 0,
         output_dir: out.path().to_path_buf(),
-        keydb: None,
         playlist: Some(scan.titles[0].playlist.clone()),
         expected_selection: Some(scan.selection_ids[&0].clone()),
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
         read_profile: Some(profile),
+        ..RipRequest::default()
     };
     let backend = LocalBdmvBackend::default();
     let run = |open: bool| {
@@ -1614,7 +1578,7 @@ fn standard_profile_checks_the_mounted_selection_before_opening_the_transport() 
     };
     let saved = run(true).unwrap();
     assert!(
-        uvrip_mkv_verify::verify_mkv_bytes(&fs::read(saved).unwrap())
+        uvrip_mkv_verify::verify_mkv_bytes(&fs::read(saved.path).unwrap())
             .unwrap()
             .passed
     );
@@ -1635,6 +1599,7 @@ fn mounted_fallback_keeps_recovery_without_preparing_the_drive_twice() {
         catalog.fallback_drive = Some(RipDrive {
             device: "Z:".to_owned(),
             prepared,
+            manages_speed: false,
         });
         let recovery = mounted_rip_recovery(&catalog, "Z:", true, &CancelToken::new(), &mut |_| {
             panic!("the fallback tried to prepare the drive a second time")
@@ -1665,13 +1630,8 @@ fn optical_profile_falls_back_to_dir_catalog_only_on_invalid_input_or_unsupporte
         device: "Z:\\".to_owned(),
         title_index: 0,
         output_dir: out_root.path().join(sub),
-        keydb: None,
-        playlist: None,
-        expected_selection: None,
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
         read_profile: Some(profile),
+        ..RipRequest::default()
     };
 
     // InvalidInput and Unsupported on a mounted BDMV directory fall back cleanly and mux valid MKV.
@@ -1693,7 +1653,7 @@ fn optical_profile_falls_back_to_dir_catalog_only_on_invalid_input_or_unsupporte
             )
             .expect("mounted BDMV dir should fall back to DirBdmvCatalog");
         let report =
-            uvrip_mkv_verify::verify_mkv_bytes(&fs::read(&mkv).unwrap()).expect("verify MKV");
+            uvrip_mkv_verify::verify_mkv_bytes(&fs::read(&mkv.path).unwrap()).expect("verify MKV");
         assert!(report.passed, "sub={sub} issues={:?}", report.issues);
     }
 
@@ -1794,12 +1754,17 @@ fn a_prepared_drive_is_prepared_again_once_it_answers() {
         RipDrive {
             device: "F:".to_owned(),
             prepared: true,
+            manages_speed: false,
         },
         CancelToken::default(),
         move |device, _| {
             assert_eq!(device, "F:");
             // Gone on the first try, back on the second.
-            Ok(seen.fetch_add(1, Ordering::SeqCst) > 0)
+            Ok(if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                DrivePreparation::Prepared
+            } else {
+                DrivePreparation::NotPrepared
+            })
         },
     );
     assert!(recovery().is_err());
@@ -1816,11 +1781,12 @@ fn scsi_wait_probes_readiness_without_repeating_setup_until_the_drive_returns() 
         RipDrive {
             device: "E:".to_owned(),
             prepared: true,
+            manages_speed: false,
         },
         cancel.clone(),
         move |_, _| {
             count.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
+            Ok(DrivePreparation::Prepared)
         },
     );
     let mut polls = 0;
@@ -1906,17 +1872,14 @@ fn reconnect_checks_the_selected_playlist_even_when_scsi_capacity_and_drive_matc
         device: "Z:".to_owned(),
         title_index: 0,
         output_dir: PathBuf::new(),
-        keydb: None,
         playlist: Some("00100.mpls".into()),
         expected_selection: Some(selection_id(
             "00100.mpls",
             &build_two_clip_mpls("00001", "00002"),
             None,
         )),
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
         read_profile: Some(ReadProfile::STANDARD),
+        ..RipRequest::default()
     };
     let disc = make_probe("00001", "00002");
     let other = make_probe("00002", "00001");
@@ -1963,6 +1926,7 @@ fn a_drive_the_rip_did_not_prepare_is_not_prepared_mid_rip() {
         RipDrive {
             device: "F:".to_owned(),
             prepared: false,
+            manages_speed: false,
         },
         CancelToken::default(),
         |_, _| panic!("the rip did not prepare this drive"),
@@ -2448,13 +2412,9 @@ fn mounted_bdmv_lookups_handle_lowercase_dirs_and_uppercase_extensions_while_rej
         device: dir.path().to_string_lossy().into_owned(),
         title_index: 1,
         output_dir: PathBuf::new(),
-        keydb: None,
         playlist: Some("00200.mpls".into()),
         expected_selection: Some(scan.selection_ids[&1].clone()),
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
-        read_profile: None,
+        ..RipRequest::default()
     };
     let read_bytes = read_selected_playlist(&catalog, &req, "00200.mpls", &cancel).unwrap();
     assert_eq!(read_bytes, mpls2);
@@ -2490,4 +2450,467 @@ fn canonical_drive_key_keeps_distinct_local_directories_separate() {
         key_a, key_b,
         "distinct local directories on the same fixed disk must not collide in DriveLeaseRegistry"
     );
+}
+
+#[test]
+fn bdmt_and_bdj_manifests_extract_artist_chapter_names_and_bd_audio_markers() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<disclib xmlns:di="urn:BDA:bdmv;discinfo">
+  <di:discinfo>
+    <di:title>
+      <di:name>Kind of Blue</di:name>
+      <di:creator>Miles Davis &amp; Sextet</di:creator>
+    </di:title>
+    <di:description>
+      <di:chapterName chapterNumber="1">So What</di:chapterName>
+      <di:chapterName chapterNumber="2">Freddie Freeloader</di:chapterName>
+    </di:description>
+  </di:discinfo>
+</disclib>"#;
+    let parsed = parse_bdmt_xml(xml);
+    assert_eq!(parsed.disc_name.as_deref(), Some("Kind of Blue"));
+    assert_eq!(parsed.artist.as_deref(), Some("Miles Davis & Sextet"));
+    assert_eq!(
+        parsed.chapter_names.get(&1).map(String::as_str),
+        Some("So What")
+    );
+    assert_eq!(
+        parsed.chapter_names.get(&2).map(String::as_str),
+        Some("Freddie Freeloader")
+    );
+
+    let manifests = vec![
+        (
+            "BDMV/JAR/00000/tracklist.xml".to_owned(),
+            r#"<pureAudio>
+                 <albumTitle>High Fidelity Pure Audio Sampler</albumTitle>
+                 <albumArtist>Studio Orchestra</albumArtist>
+                 <track number="1"><title>Prelude</title></track>
+                 <track number="2"><title>00001.m2ts</title></track>
+               </pureAudio>"#
+                .to_owned(),
+        ),
+        (
+            "BDMV/JAR/00000/album.properties".to_owned(),
+            "# comment\ntrack.2.title = Scherzo\nchapter.3 = Finale\n".to_owned(),
+        ),
+    ];
+    let bdj = bdmt::parse_bdj_album_manifests(&manifests);
+    assert!(bdj.has_bd_audio_marker);
+    assert_eq!(
+        bdj.title.as_deref(),
+        Some("High Fidelity Pure Audio Sampler")
+    );
+    assert_eq!(bdj.artist.as_deref(), Some("Studio Orchestra"));
+    assert_eq!(
+        bdj.chapter_names.get(&1).map(String::as_str),
+        Some("Prelude")
+    );
+    assert_eq!(
+        bdj.chapter_names.get(&2).map(String::as_str),
+        Some("Scherzo")
+    );
+    assert_eq!(
+        bdj.chapter_names.get(&3).map(String::as_str),
+        Some("Finale")
+    );
+
+    // Regression (#19 Low): attribute name matching must require whitespace boundary so
+    // `foo_id="9"` never falsely matches `id=`.
+    let boundary_xml = r#"<disclib xmlns:di="urn:BDA:bdmv;discinfo">
+      <di:discinfo>
+        <di:description>
+          <di:chapterName foo_id="9" id="4">Boundary Match</di:chapterName>
+          <di:chapterName foo_id="7">Should Ignore</di:chapterName>
+        </di:description>
+      </di:discinfo>
+    </disclib>"#;
+    let boundary_parsed = parse_bdmt_xml(boundary_xml);
+    assert_eq!(
+        boundary_parsed.chapter_names.get(&4).map(String::as_str),
+        Some("Boundary Match")
+    );
+    assert!(!boundary_parsed.chapter_names.contains_key(&9));
+    assert!(!boundary_parsed.chapter_names.contains_key(&7));
+}
+
+fn build_pure_audio_mpls(clip: &str, secs: u32, chapters: u32) -> Vec<u8> {
+    use uvrip_bdmv_mux::pipeline::{CODING_AVC, CODING_LPCM, CODING_TRUEHD};
+    use uvrip_testgen::bdmv::encode_mpls_with_marks;
+
+    let mut formats = BTreeMap::new();
+    formats.insert(0x1011, 0x41);
+    formats.insert(0x1100, 0x34); // 2.0 96 kHz
+    formats.insert(0x1101, 0x64); // 5.1/7.1 96 kHz
+    let out_ticks = secs * 45_000;
+    let marks: Vec<(u16, u32)> = (0..chapters)
+        .map(|i| {
+            (
+                0,
+                (u64::from(out_ticks) * u64::from(i) / u64::from(chapters)) as u32,
+            )
+        })
+        .collect();
+    encode_mpls_with_marks(
+        &MplsSpec {
+            play_items: vec![PlayItemSpec {
+                clip_name: clip.to_owned(),
+                connection_condition: CONNECTION_NON_SEAMLESS,
+                in_time: 0,
+                out_time: out_ticks,
+                video_streams: vec![StnStream {
+                    pid: 0x1011,
+                    coding_type: CODING_AVC,
+                    lang: *b"und",
+                }],
+                audio_streams: vec![
+                    StnStream {
+                        pid: 0x1100,
+                        coding_type: CODING_LPCM,
+                        lang: *b"eng",
+                    },
+                    StnStream {
+                        pid: 0x1101,
+                        coding_type: CODING_TRUEHD,
+                        lang: *b"eng",
+                    },
+                ],
+                pg_streams: Vec::new(),
+            }],
+            sub_paths: Vec::new(),
+        },
+        &marks,
+        &formats,
+    )
+}
+
+fn write_pure_audio_floor_fixture(root: &Path) {
+    fs::create_dir_all(root.join("BDMV/PLAYLIST")).unwrap();
+    fs::create_dir_all(root.join("BDMV/STREAM")).unwrap();
+    fs::create_dir_all(root.join("BDMV/META/DL")).unwrap();
+
+    // Title 0 (00001.mpls): 25 minutes; Title 1 (00002.mpls): 10-minute EP (< 18 min EPISODE_FLOOR).
+    fs::write(
+        root.join("BDMV/PLAYLIST/00001.mpls"),
+        build_pure_audio_mpls("00001", 25 * 60, 6),
+    )
+    .unwrap();
+    fs::write(
+        root.join("BDMV/PLAYLIST/00002.mpls"),
+        build_pure_audio_mpls("00002", 10 * 60, 4),
+    )
+    .unwrap();
+    // Small placeholder stream files -> low bitrate consistent with static video + audio.
+    fs::write(root.join("BDMV/STREAM/00001.m2ts"), vec![0u8; 192 * 64]).unwrap();
+    fs::write(root.join("BDMV/STREAM/00002.m2ts"), vec![0u8; 192 * 32]).unwrap();
+
+    // HDMV FirstPlayback selects playlist 00002.mpls (10 minutes).
+    let index = IndexBdmv {
+        version: BdmvVersion::V0200,
+        first_playback: IndexObjectRef::hdmv(0),
+        top_menu: IndexObjectRef::hdmv(0),
+        titles: vec![IndexTitleEntry {
+            access_type: 0,
+            target: IndexObjectRef::hdmv(0),
+        }],
+    };
+    let mobj = MovieObjectBdmv {
+        version: BdmvVersion::V0200,
+        objects: vec![MovieObject {
+            resume_intention: false,
+            menu_call_mask: false,
+            title_search_mask: false,
+            commands: vec![HdmvCommand::play_pl(2)],
+        }],
+    };
+    fs::write(
+        root.join("BDMV/index.bdmv"),
+        encode_index_bdmv(&index).expect("encode index.bdmv"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("BDMV/MovieObject.bdmv"),
+        encode_movie_object_bdmv(&mobj).expect("encode MovieObject.bdmv"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("BDMV/META/DL/bdmt_eng.xml"),
+        r#"<disclib xmlns:di="urn:BDA:bdmv;discinfo">
+             <di:discinfo>
+               <di:title>
+                 <di:name>Short EP Pure Audio</di:name>
+                 <di:creator>Chamber Trio</di:creator>
+               </di:title>
+               <di:description>
+                 <di:chapterName chapterNumber="1">Movement I</di:chapterName>
+               </di:description>
+             </di:discinfo>
+           </disclib>"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn pure_audio_bd_scan_relaxes_episode_floor_and_populates_album_metadata() {
+    // Regression: on a Pure Audio Blu-ray, a 10-minute EP pointed to by HDMV FirstPlayback
+    // alongside a 25-minute bonus session must NOT be rejected by the 18-minute EPISODE_FLOOR.
+    let dir = TempDir::new("bd-audio-floor");
+    write_pure_audio_floor_fixture(dir.path());
+
+    let scan = LocalBdmvBackend::default()
+        .scan_with_metadata(
+            dir.path().to_str().unwrap(),
+            &ScanOptions::default(),
+            &CancelToken::new(),
+            &mut |_| Ok(()),
+        )
+        .expect("scan Pure Audio BD");
+
+    assert_eq!(scan.disc_type, Some(DiscType::BdAudio));
+    let album = scan.album.as_ref().expect("album metadata");
+    assert_eq!(album.title.as_deref(), Some("Short EP Pure Audio"));
+    assert_eq!(album.artist.as_deref(), Some("Chamber Trio"));
+    assert_eq!(album.chapters.get(&0).map(Vec::len), Some(6));
+    assert_eq!(album.chapters.get(&1).map(Vec::len), Some(4));
+    assert_eq!(album.chapters[&1][0].title.as_deref(), Some("Movement I"));
+    assert_eq!(album.chapters[&1][0].duration_ns, 150_000_000_000);
+
+    let short_ep = scan
+        .titles
+        .iter()
+        .find(|t| t.playlist == "00002.mpls")
+        .expect("00002.mpls present");
+    assert!(
+        short_ep.selected,
+        "relaxed EPISODE_FLOOR on Pure Audio BD must allow 10-minute HDMV target to stay selected"
+    );
+
+    let audio_tracks = &scan.tracks[&0].audio;
+    assert_eq!(audio_tracks[0].channels.as_deref(), Some("2.0"));
+    assert_eq!(audio_tracks[0].sample_rate_hz, Some(96_000));
+    assert_eq!(audio_tracks[1].channels.as_deref(), Some("5.1/7.1"));
+    assert_eq!(audio_tracks[1].sample_rate_hz, Some(96_000));
+}
+
+struct RecordingImageScsi {
+    inner: ImageScsi,
+    cdbs: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl uvrip_drive_init::scsi::ScsiTransport for RecordingImageScsi {
+    type Error = io::Error;
+
+    fn execute(
+        &mut self,
+        request: uvrip_drive_init::scsi::ScsiRequest<'_>,
+    ) -> io::Result<uvrip_drive_init::scsi::ScsiResponse> {
+        self.cdbs.lock().unwrap().push(request.cdb.to_vec());
+        self.inner.execute(request)
+    }
+}
+
+fn build_playable_udf_volume_from_dir(dir: &Path) -> uvrip_testgen::udf250::Udf250Volume {
+    let mut builder = uvrip_testgen::udf250::Udf250Builder::new("EB1_DISC");
+    for rel in [
+        "BDMV/PLAYLIST/00100.mpls",
+        "BDMV/CLIPINF/00001.clpi",
+        "BDMV/STREAM/00001.m2ts",
+    ] {
+        builder.add_file(rel, fs::read(dir.join(rel)).unwrap());
+    }
+    // Add a small padding file so total_sectors exceeds SACD Master TOC LSN 530,
+    // ensuring the BD-ROM profile guard (not sector-count bounds) skips SACD probes.
+    builder.add_file("BDMV/AUXDATA/pad.bin", vec![0u8; 600 * 2048]);
+    builder.build()
+}
+
+#[test]
+fn optical_udf_scan_and_compatibility_never_send_set_cd_speed_max() {
+    // Regression: read-only scan / compatibility over optical SCSI must never blast
+    // SET CD SPEED MAX (0xBB), which overrides Pioneer Persistent Quiet on Slimtype EB1.
+    let disc = TempDir::new("scan-no-speed-reset");
+    write_playable_single_clip_bdmv_dir(disc.path());
+    let volume = build_playable_udf_volume_from_dir(disc.path());
+
+    let cdbs = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScsiOpticalTransport::from_transport(
+        RecordingImageScsi {
+            inner: ImageScsi(Some(volume)),
+            cdbs: Arc::clone(&cdbs),
+        },
+        ReadProfile::STANDARD.command,
+    )
+    .unwrap();
+    let OpticalUdfMedium::Bdmv(catalog) = open_optical_udf_medium_from_optical_transport(
+        transport,
+        "/dev/sr0",
+        ReadProfile::STANDARD,
+        None,
+        false,
+    )
+    .expect("open optical UDF for scan") else {
+        panic!("expected BDMV medium");
+    };
+    let scan = scan_bound_source(catalog.as_ref(), &CancelToken::new(), &mut |_| Ok(()))
+        .expect("scan optical UDF");
+    assert_eq!(scan.titles.len(), 1);
+    let compat = compatibility_for_udf_catalog(catalog.as_ref()).expect("compatibility");
+    assert_eq!(compat.status, "ready");
+    drop(catalog);
+
+    let recorded = cdbs.lock().unwrap();
+    assert!(
+        !recorded.iter().any(|cdb| cdb.first() == Some(&0xbb)),
+        "scan/compatibility must never send SET CD SPEED (0xBB): {recorded:02x?}"
+    );
+}
+
+#[test]
+fn pioneer_prepared_rip_skips_startup_speed_reset_while_non_pioneer_preserves_it() {
+    // Regression: when Pioneer drive preparation already restored F4[3] Quiet/speed mode,
+    // rip must NOT immediately clobber it with BB 00 FF FF FF FF 00 00 00 00 00 00.
+    // Non-Pioneer drives must still receive the startup speed reset (09c2aa0 contract).
+    let disc = TempDir::new("pioneer-vs-nonpioneer-speed");
+    let out = TempDir::new("pioneer-vs-nonpioneer-out");
+    write_playable_single_clip_bdmv_dir(disc.path());
+    let volume = build_playable_udf_volume_from_dir(disc.path());
+
+    let backend = LocalBdmvBackend::default();
+    let cancel = CancelToken::new();
+
+    for (manages_speed, label, expected_bb_count) in [
+        (true, "pioneer-quiet-preserved", 0usize),
+        (false, "non-pioneer-reset-preserved", 1usize),
+    ] {
+        let cdbs = Arc::new(Mutex::new(Vec::new()));
+        let req = RipRequest {
+            device: "/dev/sr0".to_owned(),
+            title_index: 0,
+            output_dir: out.path().join(label),
+            read_profile: Some(ReadProfile::STANDARD),
+            ..RipRequest::default()
+        };
+        let vol = volume.clone();
+        let cdbs_for_open = Arc::clone(&cdbs);
+        let saved = backend
+            .rip_optical_with_profile_with_prepare(
+                disc.path(),
+                "/dev/sr0",
+                ReadProfile::STANDARD,
+                &req,
+                &cancel,
+                &mut |_| Ok(()),
+                None,
+                move |_, cmd| {
+                    ScsiOpticalTransport::from_transport(
+                        RecordingImageScsi {
+                            inner: ImageScsi(Some(vol.clone())),
+                            cdbs: Arc::clone(&cdbs_for_open),
+                        },
+                        cmd,
+                    )
+                },
+                |dev, _, _, _, _| {
+                    Ok(Some(RipDrive {
+                        device: dev.to_owned(),
+                        prepared: true,
+                        manages_speed,
+                    }))
+                },
+            )
+            .expect("rip via optical SCSI");
+        assert!(
+            uvrip_mkv_verify::verify_mkv_bytes(&fs::read(&saved.path).unwrap())
+                .unwrap()
+                .passed
+        );
+        let bb_cdbs: Vec<Vec<u8>> = cdbs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cdb| cdb.first() == Some(&0xbb))
+            .cloned()
+            .collect();
+        assert_eq!(
+            bb_cdbs.len(),
+            expected_bb_count,
+            "case={label}: unexpected SET CD SPEED commands: {bb_cdbs:02x?}"
+        );
+        if expected_bb_count == 1 {
+            assert_eq!(
+                bb_cdbs[0],
+                vec![0xbb, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0]
+            );
+        }
+    }
+}
+
+#[test]
+fn unmounted_bd_profile_rip_skips_sacd_lsn_probes_and_pre_prepare_speed_reset() {
+    // Regression: an unmounted BD-ROM (profile 0x0040) rip must skip speculative SACD
+    // LSN 510/520/530 reads and must not blast SET CD SPEED MAX during initial UDF inspection.
+    let disc = TempDir::new("bd-unmounted-no-sacd-probe");
+    let out = TempDir::new("bd-unmounted-no-sacd-out");
+    write_playable_single_clip_bdmv_dir(disc.path());
+    let volume = build_playable_udf_volume_from_dir(disc.path());
+    assert!(
+        volume.total_sectors > 530,
+        "fixture must exceed SACD LSN 530 to prove profile gating skips the probe"
+    );
+
+    let cdbs = Arc::new(Mutex::new(Vec::new()));
+    let initial = ScsiOpticalTransport::from_transport(
+        RecordingImageScsi {
+            inner: ImageScsi(Some(volume)),
+            cdbs: Arc::clone(&cdbs),
+        },
+        ReadProfile::STANDARD.command,
+    )
+    .unwrap();
+    let req = RipRequest {
+        device: "/dev/sr0".to_owned(),
+        title_index: 0,
+        output_dir: out.path().to_path_buf(),
+        read_profile: Some(ReadProfile::STANDARD),
+        ..RipRequest::default()
+    };
+    let saved = LocalBdmvBackend::default()
+        .rip_optical_with_profile_with_prepare(
+            Path::new("/dev/sr0"),
+            "/dev/sr0",
+            ReadProfile::STANDARD,
+            &req,
+            &CancelToken::new(),
+            &mut |_| Ok(()),
+            Some((initial, Some(0x0040))),
+            |_, _| panic!("unencrypted disc must reuse initial preopened handle"),
+            |_, _, _, _, _| panic!("unencrypted disc must not invoke drive preparation"),
+        )
+        .expect("unmounted BD rip");
+    assert!(
+        uvrip_mkv_verify::verify_mkv_bytes(&fs::read(&saved.path).unwrap())
+            .unwrap()
+            .passed
+    );
+
+    let recorded = cdbs.lock().unwrap();
+    assert!(
+        !recorded.iter().any(|cdb| cdb.first() == Some(&0xbb)),
+        "initial pre-prepare UDF inspection must not send SET CD SPEED: {recorded:02x?}"
+    );
+    let single_sector_reads: Vec<u32> = recorded
+        .iter()
+        .filter(|cdb| cdb.first() == Some(&0xa8) && cdb.len() == 12)
+        .filter_map(|cdb| {
+            let count = u32::from_be_bytes(cdb[6..10].try_into().ok()?);
+            let lba = u32::from_be_bytes(cdb[2..6].try_into().ok()?);
+            (count == 1).then_some(lba)
+        })
+        .collect();
+    for sacd_lsn in [510u32, 520, 530] {
+        assert!(
+            !single_sector_reads.contains(&sacd_lsn),
+            "BD-ROM profile 0x0040 must not issue speculative SACD read at LSN {sacd_lsn}: {single_sector_reads:?}"
+        );
+    }
 }

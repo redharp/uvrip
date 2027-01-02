@@ -15,8 +15,30 @@ const MAX_BDMT_XML_BYTES: u64 = 262_144;
 pub struct BdmtMetadata {
     /// Human-readable disc title from `<di:title><di:name>...</di:name></di:title>`.
     pub disc_name: Option<String>,
+    /// Optional album artist or creator from `<di:creator>` / `<di:artist>`.
+    pub artist: Option<String>,
     /// Optional 1-indexed Blu-ray title names from `<di:titleName titleNumber="N">`.
     pub title_names: BTreeMap<u16, String>,
+    /// Optional 1-indexed chapter or track names from `bdmt_*.xml`.
+    pub chapter_names: BTreeMap<u32, String>,
+}
+
+/// Album metadata extracted from static BD-J XML and `.properties` manifests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BdjAlbumMetadata {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub chapter_names: BTreeMap<u32, String>,
+    pub has_bd_audio_marker: bool,
+}
+
+impl BdmtMetadata {
+    fn has_any_metadata(&self) -> bool {
+        self.disc_name.is_some()
+            || self.artist.is_some()
+            || !self.title_names.is_empty()
+            || !self.chapter_names.is_empty()
+    }
 }
 
 pub(crate) fn decode_xml_bytes(bytes: &[u8]) -> String {
@@ -46,7 +68,7 @@ pub(crate) fn decode_xml_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn is_generic_disc_name(name: &str) -> bool {
+pub(crate) fn is_generic_disc_name(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_uppercase().as_str(),
         "" | "BDMV" | "BDMV_DISC" | "BDROM" | "BD-ROM" | "BLU-RAY" | "BLU-RAY DISC" | "DISC"
@@ -103,7 +125,7 @@ pub(crate) fn read_bdmt_from_dir(bdmv_root: &Path) -> BdmtMetadata {
         if let Ok(bytes) = fs::read(&path) {
             let contents = decode_xml_bytes(&bytes);
             let parsed = parse_bdmt_xml(&contents);
-            if parsed.disc_name.is_some() || !parsed.title_names.is_empty() {
+            if parsed.has_any_metadata() {
                 return parsed;
             }
         }
@@ -142,7 +164,7 @@ pub(crate) fn read_bdmt_from_udf<R: SectorReader>(source: &mut UdfBdmvSource<R>)
         if let Ok(bytes) = vol.read_file(&rel_path) {
             let contents = decode_xml_bytes(&bytes);
             let parsed = parse_bdmt_xml(&contents);
-            if parsed.disc_name.is_some() || !parsed.title_names.is_empty() {
+            if parsed.has_any_metadata() {
                 return parsed;
             }
         }
@@ -170,6 +192,17 @@ pub fn parse_bdmt_xml(xml: &str) -> BdmtMetadata {
         }
     }
 
+    // Extract optional album artist/creator from <di:creator>, <di:artist>, <creator>, or <artist>.
+    for tag in ["di:creator", "di:artist", "creator", "artist"] {
+        if let Some(raw_artist) = extract_first_tag_body(xml, tag) {
+            let cleaned = clean_xml_text(raw_artist);
+            if !cleaned.is_empty() && !is_generic_disc_name(&cleaned) {
+                out.artist = Some(cleaned);
+                break;
+            }
+        }
+    }
+
     // Extract <di:titleName titleNumber="N">...</di:titleName> entries.
     for (attrs, body) in extract_all_tags(xml, "di:titleName")
         .into_iter()
@@ -185,7 +218,189 @@ pub fn parse_bdmt_xml(xml: &str) -> BdmtMetadata {
         }
     }
 
+    // Extract optional 1-indexed chapter/track names when present in BDMT metadata.
+    for tag in ["di:chapterName", "chapterName", "di:trackName", "trackName"] {
+        for (attrs, body) in extract_all_tags(xml, tag) {
+            let index = parse_xml_u32_any_attr(
+                attrs,
+                &["chapterNumber", "trackNumber", "number", "index", "id"],
+            );
+            if let Some(num) = index.filter(|&n| n > 0) {
+                let cleaned = clean_xml_text(body);
+                if !cleaned.is_empty() {
+                    out.chapter_names.entry(num).or_insert(cleaned);
+                }
+            }
+        }
+    }
+
     out
+}
+
+/// Extracts optional album title, artist, chapter/track names, and Pure Audio Blu-ray
+/// markers from static BD-J XML and `.properties` manifests.
+#[must_use]
+pub(crate) fn parse_bdj_album_manifests(manifests: &[(String, String)]) -> BdjAlbumMetadata {
+    let mut out = BdjAlbumMetadata::default();
+    for (path, content) in manifests {
+        if contains_bd_audio_marker(path) || contains_bd_audio_marker(content) {
+            out.has_bd_audio_marker = true;
+        }
+        let ext = Path::new(path).extension();
+        let trimmed = content.trim_start();
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("xml")) || trimmed.starts_with('<') {
+            parse_bdj_xml_manifest(content, &mut out);
+        } else if ext
+            .is_some_and(|e| e.eq_ignore_ascii_case("properties") || e.eq_ignore_ascii_case("txt"))
+        {
+            parse_bdj_properties_manifest(content, &mut out);
+        }
+    }
+    out
+}
+
+pub(crate) fn contains_bd_audio_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    // Deliberately excludes bare "hfpa" (which collides with Hollywood Foreign Press
+    // Association / Golden Globes extras on movie discs); Universal's HFPA releases
+    // carry "high fidelity pure audio" / "pure audio" and multi-lossless static streams.
+    [
+        "pure audio",
+        "pure_audio",
+        "pure-audio",
+        "pureaudio",
+        "high fidelity pure audio",
+        "bd-audio",
+        "bd_audio",
+        "bdaudio",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn parse_bdj_xml_manifest(xml: &str, out: &mut BdjAlbumMetadata) {
+    if out.title.is_none() {
+        for tag in ["albumTitle", "album_title", "album", "di:name"] {
+            if let Some(raw) = extract_first_tag_body(xml, tag) {
+                if !raw.contains('<') {
+                    let cleaned = clean_xml_text(raw);
+                    if !is_generic_disc_name(&cleaned) {
+                        out.title = Some(cleaned);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if out.artist.is_none() {
+        for tag in [
+            "albumArtist",
+            "album_artist",
+            "artist",
+            "di:artist",
+            "creator",
+            "di:creator",
+        ] {
+            if let Some(raw) = extract_first_tag_body(xml, tag) {
+                if !raw.contains('<') {
+                    let cleaned = clean_xml_text(raw);
+                    if !cleaned.is_empty() && !is_generic_disc_name(&cleaned) {
+                        out.artist = Some(cleaned);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for tag in ["track", "chapter", "di:trackName", "di:chapterName"] {
+        let mut sequential = 0u32;
+        for (attrs, body) in extract_all_tags(xml, tag) {
+            sequential = sequential.saturating_add(1);
+            let num = parse_xml_u32_any_attr(
+                attrs,
+                &["number", "trackNumber", "chapterNumber", "index", "id"],
+            )
+            .unwrap_or(sequential);
+            if num == 0 {
+                continue;
+            }
+            let raw_name = extract_first_tag_body(body, "title")
+                .or_else(|| extract_first_tag_body(body, "name"))
+                .or_else(|| (!body.contains('<')).then_some(body));
+            if let Some(raw) = raw_name {
+                let cleaned = clean_xml_text(raw);
+                if is_plausible_track_name(&cleaned) {
+                    out.chapter_names.entry(num).or_insert(cleaned);
+                }
+            }
+        }
+    }
+}
+
+fn parse_bdj_properties_manifest(text: &str, out: &mut BdjAlbumMetadata) {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let value = clean_xml_text(raw_value);
+        if value.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "album" | "album.title" | "album.name" | "disc.title" => {
+                if out.title.is_none() && !is_generic_disc_name(&value) {
+                    out.title = Some(value);
+                }
+            }
+            "artist" | "album.artist" | "albumartist" | "disc.artist" | "creator" => {
+                if out.artist.is_none() && !is_generic_disc_name(&value) {
+                    out.artist = Some(value);
+                }
+            }
+            _ => {
+                if let Some(num) = parse_properties_track_key(&key) {
+                    if is_plausible_track_name(&value) {
+                        out.chapter_names.entry(num).or_insert(value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_properties_track_key(key: &str) -> Option<u32> {
+    let rest = key
+        .strip_prefix("track.")
+        .or_else(|| key.strip_prefix("track"))
+        .or_else(|| key.strip_prefix("chapter."))
+        .or_else(|| key.strip_prefix("chapter"))?;
+    let (digits, suffix) = match rest.split_once('.') {
+        Some((num, tail)) => (num, Some(tail)),
+        None => (rest, None),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !matches!(suffix, None | Some("title" | "name")) {
+        return None;
+    }
+    let parsed = digits.parse::<u32>().ok()?;
+    (1..=999).contains(&parsed).then_some(parsed)
+}
+
+fn is_plausible_track_name(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    ![".m2ts", ".mpls", ".clpi", ".png", ".jpg", ".class", ".jar"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 fn extract_first_tag_body<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -231,17 +446,36 @@ fn extract_all_tags<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
 }
 
 fn parse_xml_u16_attr(attrs: &str, attr_name: &str) -> Option<u16> {
+    parse_xml_u32_attr(attrs, attr_name).and_then(|value| u16::try_from(value).ok())
+}
+
+fn parse_xml_u32_attr(attrs: &str, attr_name: &str) -> Option<u32> {
     let lower = attrs.to_ascii_lowercase();
     let needle = format!("{}=", attr_name.to_ascii_lowercase());
-    let idx = lower.find(&needle)?;
-    let rest = attrs[idx + needle.len()..].trim_start();
-    let quote = rest.as_bytes().first().copied()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
+    let mut search_start = 0usize;
+    while let Some(rel_idx) = lower[search_start..].find(&needle) {
+        let idx = search_start + rel_idx;
+        let boundary_ok = idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
+        search_start = idx + needle.len();
+        if !boundary_ok {
+            continue;
+        }
+        let rest = attrs[search_start..].trim_start();
+        let quote = rest.as_bytes().first().copied()?;
+        if quote != b'"' && quote != b'\'' {
+            continue;
+        }
+        let after_quote = &rest[1..];
+        let end = after_quote.find(char::from(quote))?;
+        return after_quote[..end].trim().parse::<u32>().ok();
     }
-    let after_quote = &rest[1..];
-    let end = after_quote.find(char::from(quote))?;
-    after_quote[..end].trim().parse::<u16>().ok()
+    None
+}
+
+fn parse_xml_u32_any_attr(attrs: &str, names: &[&str]) -> Option<u32> {
+    names
+        .iter()
+        .find_map(|name| parse_xml_u32_attr(attrs, name))
 }
 
 fn clean_xml_text(raw: &str) -> String {

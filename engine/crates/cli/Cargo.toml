@@ -13,13 +13,17 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+uvrip-audio-dsp = { path = "../audio-dsp" }
 uvrip-bdmv-mux = { path = "../bdmv-mux" }
+uvrip-cdda = { path = "../cdda" }
 uvrip-diag = { path = "../diag" }
 uvrip-domain = { path = "../domain" }
 uvrip-mkv-verify = { path = "../mkv-verify" }
 uvrip-disc-keys = { path = "../disc-keys" }
 uvrip-drive-init = { path = "../drive-init" }
+uvrip-dvda = { path = "../dvda" }
 uvrip-playlist = { path = "../playlist" }
+uvrip-sacd = { path = "../sacd" }
 uvrip-scsi = { path = "../scsi" }
 uvrip-transport = { path = "../transport" }
 uvrip-udf = { path = "../udf" }

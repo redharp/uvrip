@@ -15,6 +15,6 @@ pub use selection::{
     NEAR_TWIN_MAX_DURATION_DELTA_SECONDS,
 };
 pub use types::{
-    parse_languages_csv, AudioMode, CompatibilityInfo, DriveInfo, ParseModeError, SubtitleMode,
-    TitleInfo, TrackDescriptor, TrackSelectionPolicy,
+    parse_languages_csv, AudioMode, AudioOutputFormat, CompatibilityInfo, DiscType, DriveInfo,
+    ParseModeError, SubtitleMode, TitleInfo, TrackDescriptor, TrackSelectionPolicy, VideoMode,
 };

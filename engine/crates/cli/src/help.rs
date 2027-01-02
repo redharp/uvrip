@@ -71,8 +71,9 @@ Usage
   uvrip scan --device <source> [options]
 
 Options
-  --device <source>      Optical drive, BDMV directory or UDF image
+  --device <source>      Optical drive, BDMV/AUDIO_TS dir, UDF/SACD ISO or sacd://host
   --mock-titles <n>      Simulate a scan with n titles
+  --allow-non-lan        Allow sacd:// connections outside private LAN ranges
   --json                 Print progress and results as JSON lines
   --log-frames           Include diagnostics in the JSON stream
   --cancel-on-stdin-eof  Stop when stdin closes
@@ -93,7 +94,7 @@ Usage
   uvrip rip --device <source> --title <number> --output <dir> [options]
 
 Required
-  --device <source>      Optical drive, BDMV directory or UDF image
+  --device <source>      Optical drive, BDMV/AUDIO_TS directory or UDF image
   --title <number>       Title index from scan
   --output <dir>         Destination directory for the MKV file
 
@@ -105,6 +106,27 @@ Tracks
   --subtitle-pids <ids>  Keep only these subtitle PIDs, e.g. 4608
 
   Explicit PIDs from scan override the matching track mode.
+
+Audio-only & SACD
+  --video <mode>         all (default) or none
+  --audio-only           Omit video streams and write audio output
+  --audio-format <fmt>   mka, flac, wav, m4a, dsf, dff or iso (implies --video none)
+  --split-chapters       Write one audio file per chapter (implies --video none)
+  --album <title>        Override the album title tag
+  --artist <name>        Override the artist tag
+  --sacd-area <area>     stereo (default) or multichannel
+  --pcm-rate <hz>        DSD-to-PCM sample rate: 44100, 88200 (default) or 176400
+  --dsd-cutoff <khz>     DSD low-pass cutoff: 24, 30 (default), 40 or 50
+  --dsd-gain <mode>      DSD-to-PCM gain: auto (default), 0, 3 or 6
+  --allow-non-lan        Allow sacd:// connections outside private LAN ranges
+
+Audio CD (CD-DA)
+  --read-offset <n>      Signed drive read offset in stereo samples (default 0)
+  --secure               Enable secure multi-pass extraction with cache defeat
+  --c2                   Enable C2 error pointer inspection
+  --deemphasize          Emit a 24-bit de-emphasized copy when pre-emphasis is flagged
+  --decode-hdcd          Emit a 24-bit HDCD-decoded copy when HDCD is detected
+  --cue                  Write a .cue sheet (default true for CD-DA; --cue=false disables)
 
 Optical reads
   --read-profile <spec>  Use standard, compact or a JSON profile file
@@ -120,6 +142,7 @@ Optical reads
 
 Options
   --keydb <path>         Use your local KEYDB.cfg for protected media
+  --cppm-keys <path>     Use your local CPPM key file for protected DVD-Audio
   --expected-selection <sha256>
                          Stop if the selection ID from scan has changed
   --playlist NNNNN.mpls  Reuse a playlist from scan, e.g. 00800.mpls
@@ -132,7 +155,15 @@ Example
   uvrip rip --device /dev/sr0 --title 0 --output ./rips --audio preferred
 
   Key lookup tries --keydb, UVRIP_KEYDB, UVRIP_HK_CACHE, then standard
-  aacs/KEYDB.cfg locations.
+  aacs/KEYDB.cfg locations. For DVD-Audio CPPM, tries --cppm-keys then
+  UVRIP_CPPM_KEYS.
+
+  CPPM key file directives (one per line, # comments allowed):
+    SBOX = <512-hex>               Required 256-byte C2 S-box table
+    DEVICE_KEY = <col>:<row>:<14-hex>
+    MEDIA_KEY = <14-hex>           Optional direct 56-bit Media Key
+    ALBUM_ID = <16-hex>            Optional 64-bit Album ID (for ISO/dir backups)
+    ALBUM_KEY = <14-hex>           Optional direct 56-bit Album Key
 ",
     ),
     (
@@ -156,10 +187,11 @@ Example
   Check whether UVRIP can open a source. For firmware, use check-drive-init.
 
 Usage
-  uvrip compatibility --device <source> [--json]
+  uvrip compatibility --device <source> [--allow-non-lan] [--json]
 
 Options
-  --device <source>      Optical drive, BDMV directory or UDF image
+  --device <source>      Optical drive, BDMV/AUDIO_TS dir, UDF/SACD image, or sacd://host[:port]
+  --allow-non-lan        Allow non-LAN/public IP addresses for sacd:// URLs
   --json                 Print the compatibility report as JSON
 
 Example
@@ -394,6 +426,7 @@ mod tests {
                     json: true,
                     device: flag.to_owned(),
                     mock_titles: None,
+                    allow_non_lan: false,
                     cancel_on_stdin_eof: true,
                 }
             );

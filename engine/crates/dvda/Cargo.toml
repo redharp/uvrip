@@ -1,0 +1,20 @@
+[package]
+name = "uvrip-dvda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+uvrip-audio-dsp = { path = "../audio-dsp" }
+uvrip-bdmv-mux = { path = "../bdmv-mux" }
+uvrip-scsi = { path = "../scsi" }
+uvrip-transport = { path = "../transport" }
+uvrip-udf = { path = "../udf" }
+hex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

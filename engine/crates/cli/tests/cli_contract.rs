@@ -2993,7 +2993,6 @@ fn assert_optical_scsi_rip_case(
 ) {
     use std::sync::{Arc, Mutex};
     use uvrip_cli::local_backend::{open_optical_udf_catalog_with_transport, rip_bdmv_source};
-    use uvrip_domain::TrackSelectionPolicy;
     use uvrip_mkv_verify::verify_mkv_bytes;
     use uvrip_transport::{DriveKey, DriveLeaseRegistry, RipCoordinator, OPTICAL_SECTOR_BYTES};
 
@@ -3020,12 +3019,8 @@ fn assert_optical_scsi_rip_case(
         title_index: 0,
         output_dir: out_root.join(out_sub),
         keydb,
-        playlist: None,
-        expected_selection: None,
-        track_policy: TrackSelectionPolicy::default(),
-        audio_pids: None,
-        subtitle_pids: None,
         read_profile: Some(profile),
+        ..RipRequest::default()
     };
     let mut progress = |_frame: ProgressFrame| Ok(());
     let mkv_path = rip_bdmv_source(
@@ -3294,4 +3289,544 @@ fn cli_binary_rejects_non_utf8_argument_with_exit_code_2_without_panicking() {
         !String::from_utf8_lossy(&output.stderr).contains("panicked"),
         "must not panic on non-UTF-8 argv"
     );
+}
+
+#[test]
+fn mock_backend_audio_only_flags_emit_mka_and_preserve_default_mkv_wire_contract() {
+    let temp = TempDirGuard::new("mock-audio-rip");
+
+    let run_mock = |sub: &str, extra: &[&str]| {
+        let out_dir = temp.path().join(sub);
+        let mut cmd = Command::new(BIN);
+        cmd.env("UVRIP_ENGINE_MOCK", "1").args([
+            "rip",
+            "--json",
+            "--device",
+            "mock://",
+            "--title",
+            "1",
+            "--output",
+            out_dir.to_str().unwrap(),
+        ]);
+        cmd.args(extra);
+        cmd.output().expect("spawn mock rip")
+    };
+
+    // Default video rip preserves title_01.mkv and omits new optional audio fields.
+    let default_out = run_mock("default", &[]);
+    assert_eq!(default_out.status.code(), Some(0));
+    let default_stdout = String::from_utf8(default_out.stdout).unwrap();
+    let default_val: serde_json::Value =
+        serde_json::from_str(default_stdout.lines().last().unwrap()).unwrap();
+    assert!(default_val["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("title_01.mkv"));
+    assert!(default_val.get("outputs").is_none());
+    assert!(default_val.get("dr_report_path").is_none());
+    assert!(default_val.get("album_dr").is_none());
+
+    // --audio-only and --video none produce title_01.mka.
+    for (sub, extra, expected_name) in [
+        ("audio-only", &["--audio-only"][..], "title_01.mka"),
+        ("video-none", &["--video", "none"][..], "title_01.mka"),
+        ("flac", &["--audio-format", "flac"][..], "title_01.flac"),
+    ] {
+        let out = run_mock(sub, extra);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "sub={sub} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let frame: RipResultFrame = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        let path = PathBuf::from(&frame.path);
+        assert!(path.is_file(), "expected output file at {}", path.display());
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(expected_name)
+        );
+    }
+
+    // Conflicting --video all + --audio-format flac fails with exit code 2.
+    let bad = run_mock("conflict", &["--video", "all", "--audio-format", "flac"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+fn write_pure_audio_bdmv_dir(root: &Path) {
+    let fixture = uvrip_testgen::bdmv::build_pure_audio_bdmv_fixture();
+    for (rel, bytes) in &fixture.files {
+        let target = root.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(target, bytes).unwrap();
+    }
+}
+
+fn run_pure_audio_rip(disc_arg: &str, out_dir: &Path, extra: &[&str]) -> RipResultFrame {
+    let mut cmd = Command::new(BIN);
+    cmd.env_remove("UVRIP_ENGINE_MOCK").args([
+        "rip",
+        "--json",
+        "--device",
+        disc_arg,
+        "--title",
+        "0",
+        "--output",
+        out_dir.to_str().unwrap(),
+    ]);
+    cmd.args(extra);
+    let output = cmd.output().expect("spawn rip");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "extra={extra:?} stderr={} stdout={}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout),
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    serde_json::from_str(stdout.lines().last().unwrap()).expect("parse RipResultFrame")
+}
+
+#[test]
+fn cli_pure_audio_bd_scan_and_streaming_mka_end_to_end() {
+    use uvrip_domain::DiscType;
+    use uvrip_mkv_verify::{verify_mkv_file, TrackKind};
+    use uvrip_testgen::bdmv::{
+        PID_PURE_AUDIO_DTS_HD_MA, PID_PURE_AUDIO_LPCM, PID_PURE_AUDIO_TRUEHD,
+    };
+
+    let disc = TempDirGuard::new("pure-audio-scan-mka-disc");
+    let out_root = TempDirGuard::new("pure-audio-scan-mka-out");
+    write_pure_audio_bdmv_dir(disc.path());
+    let disc_arg = disc.path().to_str().unwrap();
+
+    // 1. Scan classifies Pure Audio Blu-ray, populates album/chapters and STN channels/rates.
+    let scan_out = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args(["scan", "--json", "--device", disc_arg])
+        .output()
+        .expect("spawn scan on Pure Audio BD");
+    assert_eq!(
+        scan_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let scan_stdout = String::from_utf8(scan_out.stdout).unwrap();
+    let scan_line = scan_stdout.lines().last().unwrap();
+    let scan_val: serde_json::Value = serde_json::from_str(scan_line).unwrap();
+    assert_eq!(scan_val["disc_type"], "bd_audio");
+    let scan_frame: ScanResultFrame = serde_json::from_value(scan_val).unwrap();
+    assert_eq!(scan_frame.disc_type, Some(DiscType::BdAudio));
+    let album = scan_frame.album.as_ref().expect("album metadata");
+    assert_eq!(album.title.as_deref(), Some("Synthetic Pure Audio Album"));
+    assert_eq!(album.artist.as_deref(), Some("Test Ensemble"));
+    let chapters = album.chapters.get(&0).expect("title 0 chapters");
+    assert_eq!(chapters.len(), 3);
+    assert_eq!(chapters[0].start_ns, 0);
+    assert_eq!(chapters[0].duration_ns, 500_000_000);
+    assert_eq!(chapters[1].start_ns, 500_000_000);
+    assert_eq!(chapters[1].duration_ns, 500_000_000);
+    assert_eq!(chapters[2].start_ns, 1_000_000_000);
+    assert_eq!(chapters[2].duration_ns, 500_000_000);
+
+    let audio_tracks = &scan_frame.tracks[&0].audio;
+    assert_eq!(audio_tracks.len(), 3);
+    assert_eq!(audio_tracks[0].pid, PID_PURE_AUDIO_LPCM);
+    assert_eq!(audio_tracks[0].channels.as_deref(), Some("2.0"));
+    assert_eq!(audio_tracks[0].sample_rate_hz, Some(48_000));
+    assert_eq!(audio_tracks[1].pid, PID_PURE_AUDIO_TRUEHD);
+    assert_eq!(audio_tracks[1].channels.as_deref(), Some("5.1/7.1"));
+    assert_eq!(audio_tracks[1].sample_rate_hz, Some(48_000));
+    assert_eq!(audio_tracks[2].pid, PID_PURE_AUDIO_DTS_HD_MA);
+    assert_eq!(audio_tracks[2].channels.as_deref(), Some("5.1/7.1"));
+    assert_eq!(audio_tracks[2].sample_rate_hz, Some(96_000));
+
+    // 2. Streaming audio-only .mka with CLI tag overrides passes verify-mkv with 0 video tracks.
+    let mka_frame = run_pure_audio_rip(
+        disc_arg,
+        &out_root.path().join("mka-single"),
+        &[
+            "--audio-only",
+            "--album",
+            "Override Album",
+            "--artist",
+            "Override Artist",
+        ],
+    );
+    let mka_path = PathBuf::from(&mka_frame.path);
+    assert_eq!(
+        mka_path.file_name().and_then(|n| n.to_str()),
+        Some("title_00.mka")
+    );
+    assert!(mka_path.is_file());
+    assert!(!out_root
+        .path()
+        .join("mka-single/title_00.mka.partial")
+        .exists());
+    let report = verify_mkv_file(&mka_path).expect("verify audio-only .mka");
+    assert!(report.passed, "issues={:?}", report.issues);
+    assert!(
+        report
+            .tracks
+            .iter()
+            .all(|t| t.track_type != TrackKind::Video),
+        "audio-only .mka must exclude video tracks: {:?}",
+        report.tracks
+    );
+    assert!(
+        !report.tracks.is_empty(),
+        "audio-only .mka must contain audio tracks"
+    );
+    assert!(
+        report
+            .tags
+            .iter()
+            .any(|(k, v)| k == "ALBUM" && v == "Override Album"),
+        "expected ALBUM tag in .mka: {:?}",
+        report.tags
+    );
+    assert!(
+        report
+            .tags
+            .iter()
+            .any(|(k, v)| k == "ARTIST" && v == "Override Artist"),
+        "expected ARTIST tag in .mka: {:?}",
+        report.tags
+    );
+}
+
+#[test]
+fn cli_pure_audio_bd_chapter_split_flac_wav_m4a_mka_end_to_end() {
+    use sha2::{Digest, Sha256};
+    use uvrip_mkv_verify::{verify_mkv_file, TrackKind};
+
+    let disc = TempDirGuard::new("pure-audio-extract-disc");
+    let out_root = TempDirGuard::new("pure-audio-extract-out");
+    write_pure_audio_bdmv_dir(disc.path());
+    let disc_arg = disc.path().to_str().unwrap();
+
+    // 1. Chapter-split FLAC extraction writes 3 FLAC files + dr.txt with exact SHA-256 & DR14/LUFS.
+    let flac_frame = run_pure_audio_rip(
+        disc_arg,
+        &out_root.path().join("flac-split"),
+        &["--audio-format", "flac", "--split-chapters"],
+    );
+    assert_eq!(flac_frame.outputs.len(), 3);
+    assert!(flac_frame.album_dr.is_some());
+    let dr_path = PathBuf::from(
+        flac_frame
+            .dr_report_path
+            .as_deref()
+            .expect("dr_report_path"),
+    );
+    assert!(
+        dr_path.is_file(),
+        "dr.txt must exist at {}",
+        dr_path.display()
+    );
+    for entry in &flac_frame.outputs {
+        let bytes = fs::read(&entry.path).expect("read extracted FLAC");
+        assert!(
+            bytes.starts_with(b"fLaC"),
+            "invalid FLAC header in {}",
+            entry.path
+        );
+        let actual_sha = hex::encode(Sha256::digest(&bytes));
+        assert_eq!(actual_sha, entry.sha256);
+        assert!(entry.dr14.is_some());
+        assert!(entry.loudness_lufs.is_some());
+    }
+
+    // 2. Chapter-split WAV extraction writes 3 valid RIFF/WAVE files + dr.txt.
+    let wav_frame = run_pure_audio_rip(
+        disc_arg,
+        &out_root.path().join("wav-split"),
+        &["--audio-format", "wav", "--split-chapters"],
+    );
+    assert_eq!(wav_frame.outputs.len(), 3);
+    assert!(wav_frame.dr_report_path.is_some());
+    for entry in &wav_frame.outputs {
+        let bytes = fs::read(&entry.path).expect("read extracted WAV");
+        assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE");
+    }
+
+    // 3. Chapter-split M4A extraction auto-selects TrueHD stream and writes 3 ISO-BMFF files.
+    let m4a_frame = run_pure_audio_rip(
+        disc_arg,
+        &out_root.path().join("m4a-split"),
+        &["--audio-format", "m4a", "--split-chapters"],
+    );
+    assert_eq!(m4a_frame.outputs.len(), 3);
+    for entry in &m4a_frame.outputs {
+        let bytes = fs::read(&entry.path).expect("read extracted M4A");
+        assert!(bytes.len() >= 12 && &bytes[4..8] == b"ftyp");
+    }
+
+    // 4. Chapter-split MKA extraction writes 3 valid audio-only .mka files passing verify-mkv.
+    let split_mka_frame = run_pure_audio_rip(
+        disc_arg,
+        &out_root.path().join("mka-split"),
+        &["--split-chapters"],
+    );
+    assert_eq!(split_mka_frame.outputs.len(), 3);
+    for entry in &split_mka_frame.outputs {
+        let rep = verify_mkv_file(Path::new(&entry.path)).expect("verify chapter .mka");
+        assert!(rep.passed, "chapter {} issues={:?}", entry.path, rep.issues);
+        assert!(rep.tracks.iter().all(|t| t.track_type != TrackKind::Video));
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_cdda_mock_scan_compatibility_and_secure_archival_rip_flac_and_wav() {
+    // Regression: exercises end-to-end CD-DA CLI contract over `cdda-mock://` — scan DiscType::Cdda
+    // + AlbumInfo DiscIDs/CD-Text/HTOA/pre-emphasis/CD-Extra, compatibility, and secure archival
+    // rips to both FLAC and WAV with 24-bit de-emphasis, 24-bit HDCD, .cue, .log, dr.txt, and
+    // exact SHA-256 verification.
+    use sha2::{Digest, Sha256};
+    use uvrip_domain::DiscType;
+
+    // 1. Scan cdda-mock://
+    let scan_out = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args(["scan", "--json", "--device", "cdda-mock://"])
+        .output()
+        .expect("spawn uvrip scan cdda-mock://");
+    assert_eq!(
+        scan_out.status.code(),
+        Some(0),
+        "stderr={:?}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let scan_stdout = String::from_utf8(scan_out.stdout).unwrap();
+    let scan_frame: ScanResultFrame = scan_stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<ScanResultFrame>(l).ok())
+        .find(|f| f.kind == "result")
+        .expect("ScanResultFrame");
+
+    assert_eq!(scan_frame.disc_type, Some(DiscType::Cdda));
+    assert_eq!(scan_frame.disc_name.as_deref(), Some("Red Book Sessions"));
+    assert_eq!(scan_frame.titles.len(), 1);
+    assert_eq!(scan_frame.titles[0].chapters, 3);
+
+    let album = scan_frame.album.as_ref().expect("CD-DA AlbumInfo");
+    assert_eq!(album.title.as_deref(), Some("Red Book Sessions"));
+    assert_eq!(album.artist.as_deref(), Some("The Red Book Quartet"));
+    assert_eq!(album.mcn.as_deref(), Some("0724355678904"));
+    assert!(album.is_cd_extra);
+    assert!(album.htoa_detected);
+    assert!(album.pre_emphasis_detected);
+    assert!(album
+        .musicbrainz_discid
+        .as_ref()
+        .is_some_and(|s| s.len() == 28));
+    assert!(album.ctdb_tocid.as_ref().is_some_and(|s| s.len() == 28));
+    assert!(album
+        .accuraterip_lookup_key
+        .as_ref()
+        .is_some_and(|s| s.starts_with("dBAR-003-")));
+    let chapters = album.chapters.get(&0).expect("CD-DA track list");
+    assert_eq!(chapters.len(), 3);
+    assert!(chapters[0].pre_emphasis);
+    assert_eq!(chapters[0].isrc.as_deref(), Some("USUVR8400001"));
+    assert_eq!(chapters[1].pregap_sectors, Some(30));
+
+    // 2. Compatibility cdda-mock://
+    let compat_out = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args(["compatibility", "--json", "--device", "cdda-mock://"])
+        .output()
+        .expect("spawn compatibility cdda-mock://");
+    assert_eq!(compat_out.status.code(), Some(0));
+    let compat: CompatibilityInfo =
+        serde_json::from_str(String::from_utf8(compat_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(compat.status, "ready");
+    assert_eq!(compat.firmware_type, "Red Book CD-DA");
+
+    // 3. Secure FLAC archival rip with --deemphasize, --decode-hdcd, --cue, --c2, --read-offset 0
+    let out_root = TempDirGuard::new("cdda-cli-rip");
+    let flac_dir = out_root.path().join("flac");
+    let rip_out = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args([
+            "rip",
+            "--json",
+            "--device",
+            "cdda-mock://",
+            "--title",
+            "0",
+            "--output",
+            flac_dir.to_str().unwrap(),
+            "--secure",
+            "--c2",
+            "--read-offset",
+            "0",
+            "--deemphasize",
+            "--decode-hdcd",
+            "--cue",
+        ])
+        .output()
+        .expect("spawn CD-DA FLAC rip");
+    assert_eq!(
+        rip_out.status.code(),
+        Some(0),
+        "stderr={:?}",
+        String::from_utf8_lossy(&rip_out.stderr)
+    );
+    let rip_stdout = String::from_utf8(rip_out.stdout).unwrap();
+    let rip_frame: RipResultFrame = rip_stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<RipResultFrame>(l).ok())
+        .find(|f| f.kind == "result")
+        .expect("RipResultFrame");
+
+    // Outputs: HTOA (1) + 3 archival 16-bit FLACs + Track 1 24-bit de-emph + Track 2 24-bit HDCD = 6
+    assert_eq!(
+        rip_frame.outputs.len(),
+        6,
+        "outputs={:?}",
+        rip_frame.outputs
+    );
+    assert!(rip_frame
+        .cue_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p).is_file()));
+    assert!(rip_frame
+        .log_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p).is_file()));
+    assert!(rip_frame
+        .dr_report_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p).is_file()));
+
+    for entry in &rip_frame.outputs {
+        let bytes = fs::read(&entry.path).expect("read CD-DA FLAC output");
+        assert!(bytes.starts_with(b"fLaC"), "not FLAC: {}", entry.path);
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), entry.sha256);
+    }
+
+    // 4. WAV rip with --cue=false disables .cue emission while preserving 24-bit de-emph & HDCD WAVs.
+    let wav_dir = out_root.path().join("wav");
+    let wav_out = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args([
+            "rip",
+            "--json",
+            "--device",
+            "cdda-mock://",
+            "--title",
+            "0",
+            "--output",
+            wav_dir.to_str().unwrap(),
+            "--audio-format",
+            "wav",
+            "--deemphasize",
+            "--decode-hdcd",
+            "--cue=false",
+        ])
+        .output()
+        .expect("spawn CD-DA WAV rip");
+    assert_eq!(
+        wav_out.status.code(),
+        Some(0),
+        "stderr={:?}",
+        String::from_utf8_lossy(&wav_out.stderr)
+    );
+    let wav_frame: RipResultFrame = String::from_utf8(wav_out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<RipResultFrame>(l).ok())
+        .find(|f| f.kind == "result")
+        .expect("WAV RipResultFrame");
+    assert_eq!(wav_frame.outputs.len(), 6);
+    assert_eq!(wav_frame.cue_path, None);
+    for entry in &wav_frame.outputs {
+        let bytes = fs::read(&entry.path).expect("read CD-DA WAV output");
+        assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE");
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), entry.sha256);
+    }
+}
+
+#[test]
+fn cli_cdda_local_bincue_fixture_scans_and_rips_end_to_end() {
+    // Regression: verifies a local BIN+CUE audio CD fixture auto-detects as DiscType::Cdda
+    // and extracts FLAC + .cue + .log through the real CLI binary.
+    use uvrip_domain::DiscType;
+
+    let fixture = TempDirGuard::new("cdda-bincue-cli");
+    let out_dir = TempDirGuard::new("cdda-bincue-cli-out");
+
+    fs::write(fixture.path().join("album.bin"), vec![0x18u8; 150 * 2352]).unwrap();
+    let cue_path = fixture.path().join("album.cue");
+    fs::write(
+        &cue_path,
+        "\
+PERFORMER \"BIN Artist\"
+TITLE \"BIN Album\"
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    TITLE \"Opening\"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE \"Closing\"
+    INDEX 01 00:01:00
+",
+    )
+    .unwrap();
+
+    let scan_out = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args(["scan", "--json", "--device", cue_path.to_str().unwrap()])
+        .output()
+        .expect("spawn scan BIN+CUE");
+    assert_eq!(scan_out.status.code(), Some(0));
+    let scan_frame: ScanResultFrame = String::from_utf8(scan_out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<ScanResultFrame>(l).ok())
+        .find(|f| f.kind == "result")
+        .expect("BIN+CUE ScanResultFrame");
+    assert_eq!(scan_frame.disc_type, Some(DiscType::Cdda));
+    assert_eq!(scan_frame.titles[0].chapters, 2);
+
+    let rip_out = Command::new(BIN)
+        .env_remove("UVRIP_ENGINE_MOCK")
+        .args([
+            "rip",
+            "--json",
+            "--device",
+            cue_path.to_str().unwrap(),
+            "--title",
+            "0",
+            "--output",
+            out_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn rip BIN+CUE");
+    assert_eq!(
+        rip_out.status.code(),
+        Some(0),
+        "stderr={:?}",
+        String::from_utf8_lossy(&rip_out.stderr)
+    );
+    let rip_frame: RipResultFrame = String::from_utf8(rip_out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<RipResultFrame>(l).ok())
+        .find(|f| f.kind == "result")
+        .expect("BIN+CUE RipResultFrame");
+    assert_eq!(rip_frame.outputs.len(), 2);
+    assert!(rip_frame.cue_path.is_some());
+    assert!(rip_frame.log_path.is_some());
 }

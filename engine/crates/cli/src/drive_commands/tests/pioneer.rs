@@ -64,6 +64,7 @@ struct PioneerDrive<'a> {
     changed_selector: bool,
     initial_descriptor: Option<u32>,
     disc_reply: [u8; 4],
+    pending_ua_reset: bool,
 }
 
 /// Reply words sent by the source warm program (`warm.S`) to `3C 02 77 12`.
@@ -84,7 +85,29 @@ impl<'a> PioneerDrive<'a> {
             changed_selector: false,
             initial_descriptor: None,
             disc_reply: DISC_SUCCEEDED,
+            pending_ua_reset: false,
         }
+    }
+}
+
+fn ua_reset_response(transfer: DataTransfer<'_>) -> ScsiResponse {
+    let mut sense = vec![0u8; 18];
+    sense[0] = 0x70;
+    sense[2] = 0x06;
+    sense[7] = 10;
+    sense[12] = 0x29;
+    let residual = match transfer {
+        DataTransfer::Read(n) => n,
+        DataTransfer::Write(b) => b.len(),
+    };
+    ScsiResponse {
+        data: vec![],
+        sense,
+        scsi_status: 2,
+        host_status: 0,
+        driver_status: 8,
+        transferred: 0,
+        residual,
     }
 }
 
@@ -93,6 +116,10 @@ impl ScsiTransport for PioneerDrive<'_> {
 
     fn execute(&mut self, request: ScsiRequest<'_>) -> io::Result<ScsiResponse> {
         self.commands.push(request.cdb.to_vec());
+        if self.pending_ua_reset && request.cdb[0] != 0x12 {
+            self.pending_ua_reset = false;
+            return Ok(ua_reset_response(request.transfer));
+        }
         let entry = catalog::by_id(self.fixture.id).unwrap();
         let protocol = &entry.protocol;
         match request.transfer {
@@ -189,7 +216,10 @@ fn init_and_rip_upload_the_matching_programs() {
                 Ok(drive)
             };
             if rip {
-                assert!(prepare_optical_drive_for_rip_with("F:", &cancel, open).unwrap());
+                assert_eq!(
+                    prepare_optical_drive_for_rip_with("F:", &cancel, open).unwrap(),
+                    DrivePreparation::PreparedPioneer
+                );
             } else {
                 let options =
                     parse_options(&["--device", "F:", "--json", "--prepare-read"], true).unwrap();
@@ -279,7 +309,10 @@ fn check_active_resident(disc_reply: [u8; 4]) {
             let events = std::sync::Arc::new(EventNames::default());
             let guard = uvrip_diag::install(events.clone());
             if rip {
-                assert!(prepare_optical_drive_for_rip_with("F:", &cancel, open).unwrap());
+                assert_eq!(
+                    prepare_optical_drive_for_rip_with("F:", &cancel, open).unwrap(),
+                    DrivePreparation::PreparedPioneer
+                );
             } else {
                 let options =
                     parse_options(&["--device", "F:", "--json", "--prepare-read"], true).unwrap();
@@ -404,4 +437,103 @@ fn unexpected_disc_reply_stops_before_refresh_reads() {
             );
         }
     }
+}
+
+#[test]
+fn reconnect_on_already_active_ud04_absorbs_reset_ua_and_skips_futile_repeated_warm_upload() {
+    // Regression: after an in-place USB bus reset (06/29/00) or reopen_for_spot where
+    // bdr-ud04-1.14-bdef6e7a (Slimtype EB1 / BDR-UD04) kept our bundled resident in SRAM,
+    // reprepare must absorb pending UA via TUR, verify our resident descriptor, and NOT
+    // send a second warm MODE SELECT upload, 3C 02 77 12 (which returns BEFA10ED on UD04),
+    // SET CD SPEED, or FUA refresh reads.
+    let ud04 = FIXTURES
+        .iter()
+        .find(|f| f.id == "bdr-ud04-1.14-bdef6e7a")
+        .expect("UD04 fixture");
+    let (mut writes, mut commands) = (vec![], vec![]);
+    let cancel = CancelToken::new();
+    let mut drive = PioneerDrive {
+        initial_descriptor: Some(ud04.descriptor),
+        disc_reply: DISC_FAILED,
+        pending_ua_reset: true,
+        ..PioneerDrive::new(ud04, &mut writes, &mut commands)
+    };
+    let events = std::sync::Arc::new(EventNames::default());
+    let guard = uvrip_diag::install(events.clone());
+    let prep = reprepare_connected_drive(&mut drive, &cancel).unwrap();
+    drop(guard);
+
+    assert_eq!(prep, DrivePreparation::PreparedPioneer);
+    assert!(
+        writes.is_empty(),
+        "must not send warm upload on active reconnect"
+    );
+    assert!(events
+        .0
+        .lock()
+        .unwrap()
+        .contains(&"pioneer_reconnect_resident_active"));
+    let opcodes: Vec<u8> = commands.iter().map(|cdb| cdb[0]).collect();
+    assert_eq!(
+        opcodes,
+        [0x00, 0x00, 0x12, 0x12, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c]
+    );
+    assert!(
+        !commands.iter().any(|cdb| cdb[0] == 0x55
+            || cdb[0] == 0xbb
+            || cdb[0] == 0x28
+            || cdb.starts_with(&[0x3c, 2, 0x77, 0x12])),
+        "unexpected warm/speed/FUA command on already-active reconnect: {commands:02x?}"
+    );
+}
+
+#[test]
+fn reconnect_on_power_cycled_ud04_absorbs_reset_ua_and_runs_full_cold_and_warm_setup() {
+    // Regression: after a real USB power-cycle that wiped SRAM on bdr-ud04-1.14-bdef6e7a,
+    // reprepare must absorb 06/29/00 UA via TUR and run full cold + warm initialization.
+    let ud04 = FIXTURES
+        .iter()
+        .find(|f| f.id == "bdr-ud04-1.14-bdef6e7a")
+        .expect("UD04 fixture");
+    let (mut writes, mut commands) = (vec![], vec![]);
+    let cancel = CancelToken::new();
+    let mut drive = PioneerDrive {
+        initial_descriptor: None,
+        disc_reply: DISC_SUCCEEDED,
+        pending_ua_reset: true,
+        ..PioneerDrive::new(ud04, &mut writes, &mut commands)
+    };
+    let prep = reprepare_connected_drive(&mut drive, &cancel).unwrap();
+    assert_eq!(prep, DrivePreparation::PreparedPioneer);
+    assert_eq!(writes, ud04.hashes);
+    assert_eq!(commands[0], [0u8; 6]);
+    assert_eq!(commands[1], [0u8; 6]);
+
+    // Cold reconnect with BEFA10ED right after activation must still fail closed.
+    let (mut fail_writes, mut fail_commands) = (vec![], vec![]);
+    let mut failed_drive = PioneerDrive {
+        initial_descriptor: None,
+        disc_reply: DISC_FAILED,
+        pending_ua_reset: true,
+        ..PioneerDrive::new(ud04, &mut fail_writes, &mut fail_commands)
+    };
+    let err = reprepare_connected_drive(&mut failed_drive, &cancel).unwrap_err();
+    assert_eq!(err.error_code(), "pioneer_disc_operation_failed");
+}
+
+#[test]
+fn reconnect_rejects_foreign_active_resident_on_ud04_without_writing() {
+    let ud04 = FIXTURES
+        .iter()
+        .find(|f| f.id == "bdr-ud04-1.14-bdef6e7a")
+        .expect("UD04 fixture");
+    let (mut writes, mut commands) = (vec![], vec![]);
+    let mut drive = PioneerDrive {
+        initial_descriptor: Some(ud04.descriptor + 0x1e),
+        ..PioneerDrive::new(ud04, &mut writes, &mut commands)
+    };
+    let err = reprepare_connected_drive(&mut drive, &CancelToken::new()).unwrap_err();
+    assert_eq!(err.error_code(), "pioneer_read_setup_failed");
+    assert!(err.to_string().contains("power-cycle"), "{err}");
+    assert_eq!(writes, [] as [String; 0]);
 }

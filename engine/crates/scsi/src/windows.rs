@@ -15,6 +15,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
+const FILE_SHARE_DELETE: u32 = 4;
 const OPEN_EXISTING: u32 = 3;
 const IOCTL_SCSI_PASS_THROUGH: u32 = 0x0004_d004;
 const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002d_1080;
@@ -282,7 +283,7 @@ fn has_mounted_media(letter: u8) -> bool {
     }
 }
 
-fn query_storage_device_property(letter: u8) -> Option<(String, String, String)> {
+fn query_storage_device_property(letter: u8) -> crate::StoragePropertyOutcome {
     let path = [
         0x5c,
         0x5c,
@@ -292,14 +293,15 @@ fn query_storage_device_property(letter: u8) -> Option<(String, String, String)>
         0x3a,
         0,
     ];
-    // Open with access = 0 (metadata query only): works without admin rights and never
-    // conflicts with concurrent drive handles.
+    // Open with access = 0 (metadata query only): works without admin rights and avoids
+    // SCSI passthrough, but still fails with ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED
+    // when another process holds the drive exclusively (share=0).
     // SAFETY: `path` is a live, NUL-terminated UTF-16 device path.
     let raw = unsafe {
         CreateFileW(
             path.as_ptr(),
             0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
             0,
@@ -307,7 +309,9 @@ fn query_storage_device_property(letter: u8) -> Option<(String, String, String)>
         )
     };
     if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-        return None;
+        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+        let err = unsafe { GetLastError() };
+        return crate::classify_windows_storage_property_error(err);
     }
     // SAFETY: CreateFileW just returned a valid, uniquely owned handle.
     let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
@@ -328,11 +332,19 @@ fn query_storage_device_property(letter: u8) -> Option<(String, String, String)>
             ptr::null_mut(),
         )
     };
-    if ok == 0 || (returned as usize) < 28 {
-        return None;
+    if ok == 0 {
+        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+        let err = unsafe { GetLastError() };
+        return crate::classify_windows_storage_property_error(err);
+    }
+    if (returned as usize) < 28 {
+        return crate::StoragePropertyOutcome::Unavailable;
     }
     let len = (returned as usize).min(output.len());
-    crate::parse_storage_device_descriptor(&output[..len])
+    match crate::parse_storage_device_descriptor(&output[..len]) {
+        Some(identity) => crate::StoragePropertyOutcome::Found(identity),
+        None => crate::StoragePropertyOutcome::Unavailable,
+    }
 }
 
 fn query_inquiry(device: &str) -> Option<(String, String, String)> {
@@ -370,9 +382,10 @@ fn probe_optical_drive(letter: u8) -> OpticalDriveInfo {
     let device = format!("{ch}:");
     let volume_label = volume_label_for_letter(letter).unwrap_or_default();
     let has_media = !volume_label.is_empty() || has_mounted_media(letter);
-    let (vendor, product, revision) = query_storage_device_property(letter)
-        .or_else(|| query_inquiry(&device))
-        .unwrap_or_default();
+    let (vendor, product, revision) =
+        crate::resolve_windows_drive_identity(query_storage_device_property(letter), || {
+            query_inquiry(&device)
+        });
     OpticalDriveInfo {
         letter: ch,
         device,

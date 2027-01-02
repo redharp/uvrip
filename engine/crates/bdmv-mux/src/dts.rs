@@ -229,6 +229,13 @@ impl XllPbrState {
     pub const fn is_closed(&self) -> bool {
         self.remaining_pbr == 0
     }
+
+    /// Returns `true` when a chapter or track split may cleanly begin on `au`
+    /// without orphaning any in-flight XLL PBR continuation bytes.
+    #[must_use]
+    pub const fn can_split_before(&self, au: &DtsAccessUnit) -> bool {
+        can_prune_seam_overlap(au, self)
+    }
 }
 
 /// Determines whether a candidate `PlayItem` seam overlap AU may be safely pruned.

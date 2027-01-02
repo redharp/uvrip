@@ -1,6 +1,7 @@
 //! Explicit LG and Pioneer drive compatibility checks and runtime initialization.
 
 use std::io::{self, Write};
+use std::time::Duration;
 
 use hex::encode as hex_encode;
 
@@ -121,17 +122,40 @@ pub fn run(
     })
 }
 
+/// Outcome of automatic optical drive preparation for a rip session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrivePreparation {
+    /// No matching drive profile or direct SCSI access was unavailable.
+    NotPrepared,
+    /// Drive prepared without Pioneer `F4[3]` speed-mode management (e.g. LG).
+    Prepared,
+    /// Pioneer drive prepared with its `F4[3]` Quiet/speed state managed by read setup.
+    PreparedPioneer,
+}
+
+impl DrivePreparation {
+    #[must_use]
+    pub(crate) const fn is_prepared(self) -> bool {
+        !matches!(self, Self::NotPrepared)
+    }
+
+    #[must_use]
+    pub(crate) const fn manages_speed(self) -> bool {
+        matches!(self, Self::PreparedPioneer)
+    }
+}
+
 /// Runs checked drive initialization and LG/Pioneer disc-dependent read setup
 /// on a single optical drive before reading protected Blu-ray content.
 ///
 /// An active LG resident still needs per-disc setup. Unsupported identities,
 /// drives this build has no runtime for and unavailable SCSI pass-through
-/// return `Ok(false)` before any write. Busy devices and invalid device paths
-/// are errors. Only the LG activation status poll repeats.
+/// return `Ok(DrivePreparation::NotPrepared)` before any write. Busy devices
+/// and invalid device paths are errors. Only the LG activation status poll repeats.
 pub(crate) fn prepare_optical_drive_for_rip(
     device: &str,
     cancel: &CancelToken,
-) -> Result<bool, EngineError> {
+) -> Result<DrivePreparation, EngineError> {
     prepare_optical_drive_for_rip_with(device, cancel, open_native_scsi_device)
 }
 
@@ -139,7 +163,7 @@ fn prepare_optical_drive_for_rip_with<T: ScsiTransport<Error = io::Error>>(
     device: &str,
     cancel: &CancelToken,
     open: impl FnOnce(&str, AccessMode) -> io::Result<T>,
-) -> Result<bool, EngineError> {
+) -> Result<DrivePreparation, EngineError> {
     check_cancel(cancel)?;
     let mut scsi_device = match open(device, AccessMode::ReadWrite) {
         Ok(dev) => dev,
@@ -151,7 +175,7 @@ fn prepare_optical_drive_for_rip_with<T: ScsiTransport<Error = io::Error>>(
         {
             return Err(open_error(&error));
         }
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(DrivePreparation::NotPrepared),
     };
     prepare_connected_drive(&mut scsi_device, cancel)
 }
@@ -159,26 +183,95 @@ fn prepare_optical_drive_for_rip_with<T: ScsiTransport<Error = io::Error>>(
 pub(crate) fn prepare_connected_drive(
     scsi_device: &mut impl ScsiTransport<Error = io::Error>,
     cancel: &CancelToken,
-) -> Result<bool, EngineError> {
+) -> Result<DrivePreparation, EngineError> {
+    prepare_connected_drive_inner(scsi_device, cancel, false)
+}
+
+/// Re-prepares an already-verified same-disc optical drive after a mid-rip
+/// disconnect, USB reset (`06/29/00`), or recovery handle reopen.
+///
+/// Absorbs pending Unit Attention / spin-up via `TEST UNIT READY` before
+/// vendor identity reads. For Pioneer drives whose bundled resident survived
+/// the reset in SRAM (`already_active`), verifies the resident without
+/// repeating warm `MODE SELECT` / `3C 02 77 12` (`BEFA10ED` on UD04/EB1).
+/// After a real power-cycle where SRAM was cleared, runs full cold + warm setup.
+pub(crate) fn reprepare_optical_drive_for_rip(
+    device: &str,
+    cancel: &CancelToken,
+) -> Result<DrivePreparation, EngineError> {
+    reprepare_optical_drive_for_rip_with(device, cancel, open_native_scsi_device)
+}
+
+fn reprepare_optical_drive_for_rip_with<T: ScsiTransport<Error = io::Error>>(
+    device: &str,
+    cancel: &CancelToken,
+    open: impl FnOnce(&str, AccessMode) -> io::Result<T>,
+) -> Result<DrivePreparation, EngineError> {
+    check_cancel(cancel)?;
+    let mut scsi_device = match open(device, AccessMode::ReadWrite) {
+        Ok(dev) => dev,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return Err(open_error(&error));
+        }
+        Err(_) => return Ok(DrivePreparation::NotPrepared),
+    };
+    reprepare_connected_drive(&mut scsi_device, cancel)
+}
+
+pub(crate) fn reprepare_connected_drive(
+    scsi_device: &mut impl ScsiTransport<Error = io::Error>,
+    cancel: &CancelToken,
+) -> Result<DrivePreparation, EngineError> {
+    prepare_connected_drive_inner(scsi_device, cancel, true)
+}
+
+fn prepare_connected_drive_inner(
+    scsi_device: &mut impl ScsiTransport<Error = io::Error>,
+    cancel: &CancelToken,
+    same_disc_reconnect: bool,
+) -> Result<DrivePreparation, EngineError> {
     let mut transport = TracingTransport {
         device: scsi_device,
         log: None::<NdjsonWriter<&mut io::Sink>>,
         cancel,
     };
+    if same_disc_reconnect {
+        uvrip_drive_init::pioneer::wait_unit_ready(
+            &mut transport,
+            cancel.as_atomic(),
+            Duration::from_secs(15),
+            Duration::from_millis(250),
+        )
+        .map_err(|error| read_setup_failure(error, cancel))?;
+    }
     let identity = match discover_identity(&mut transport, cancel) {
         Ok(id) => id,
         Err(EngineError::DriveInit {
             code: "unsupported_drive_firmware" | "drive_identity_rejected",
             ..
-        }) => return Ok(false),
+        }) => return Ok(DrivePreparation::NotPrepared),
         Err(error) => return Err(error),
     };
-    match identity.initialize(&mut transport, cancel, true) {
-        Ok(_) => Ok(true),
+    let preparation = match &identity {
+        DriveIdentity::Lg(_) => DrivePreparation::Prepared,
+        DriveIdentity::Pioneer(_) => DrivePreparation::PreparedPioneer,
+    };
+    let init_result = if same_disc_reconnect {
+        identity.reprepare_for_same_disc(&mut transport, cancel)
+    } else {
+        identity.initialize(&mut transport, cancel, true)
+    };
+    match init_result {
+        Ok(_) => Ok(preparation),
         Err(EngineError::DriveInit {
             code: "unsupported_drive_firmware",
             ..
-        }) => Ok(false),
+        }) => Ok(DrivePreparation::NotPrepared),
         Err(error) => Err(error),
     }
 }
@@ -317,6 +410,65 @@ impl DriveIdentity {
                 } else {
                     Outcome::AlreadyActive
                 })
+            }
+        }
+    }
+
+    fn reprepare_for_same_disc(
+        &self,
+        transport: &mut impl ScsiTransport<Error = TraceError>,
+        cancel: &CancelToken,
+    ) -> Result<Outcome, EngineError> {
+        match self {
+            Self::Lg(profile) => {
+                let outcome = lg::initialize_bundled_lg(transport, *profile, cancel.as_atomic())
+                    .map_err(|error| init_error(&error))?;
+                finish_lg(transport, outcome, cancel, true)
+            }
+            Self::Pioneer(identity) => {
+                let runtime = catalog::bundled(identity.entry().id)
+                    .map_err(|error| catalog_runtime_error(&error))?;
+                let activated = catalog::initialize_identified(
+                    transport,
+                    identity,
+                    &runtime,
+                    cancel.as_atomic(),
+                )
+                .map_err(|e| pioneer_error(&e))?;
+                if activated {
+                    let reply = catalog::prepare_read_identified(
+                        transport,
+                        identity,
+                        &runtime,
+                        PioneerReadOptions::hardened(),
+                        cancel.as_atomic(),
+                    )
+                    .map_err(|error| read_setup_failure(error, cancel))?;
+                    check_disc_operation(reply, true)?;
+                    Ok(Outcome::Activated)
+                } else {
+                    // The drive's volatile SRAM survived the reset or handle reopen for
+                    // this same verified disc. Verify our bundled resident is intact
+                    // without repeating warm upload / 3C 02 77 12 (which returns BEFA10ED
+                    // on UD04/EB1 when already active).
+                    catalog::verify_active_resident_identified(
+                        transport,
+                        identity,
+                        &runtime,
+                        cancel.as_atomic(),
+                    )
+                    .map_err(|error| read_setup_failure(error, cancel))?;
+                    event!(
+                        Level::Info,
+                        "pioneer_reconnect_resident_active",
+                        format!(
+                            "Pioneer runtime {} remained active across reconnect; skipping repeated warm setup",
+                            identity.entry().id
+                        ),
+                        profile = identity.entry().id,
+                    );
+                    Ok(Outcome::AlreadyActive)
+                }
             }
         }
     }

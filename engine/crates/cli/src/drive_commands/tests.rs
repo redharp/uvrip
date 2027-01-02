@@ -286,19 +286,18 @@ fn optical_rip_initializes_wh16ns60_103_with_patched_firmware_and_prepares_media
     replies.extend([status(), good_response(media), good_response(vec![0; 4])]);
     replies.extend((0..4).map(|_| good_response(vec![0; 2048])));
     let mut commands = Vec::new();
-    assert!(prepare_optical_drive_for_rip_with(
-        "/dev/sr0",
-        &CancelToken::new(),
-        |device, access| {
+    assert_eq!(
+        prepare_optical_drive_for_rip_with("/dev/sr0", &CancelToken::new(), |device, access| {
             assert_eq!(device, "/dev/sr0");
             assert!(matches!(access, AccessMode::ReadWrite));
             Ok(RipReplay {
                 replies,
                 commands: &mut commands,
             })
-        }
-    )
-    .unwrap());
+        })
+        .unwrap(),
+        DrivePreparation::Prepared
+    );
     assert_eq!(
         commands.iter().map(|cdb| cdb[0]).collect::<Vec<_>>(),
         [
@@ -352,7 +351,7 @@ fn inactive_stock_lg_rejects_explicit_init_but_allows_rip_without_upload() {
         Ok(Replay::inactive_stock_lg(&mut commands))
     })
     .unwrap();
-    assert!(!prepared);
+    assert!(!prepared.is_prepared());
     assert_eq!(commands, expected_reads);
 }
 
@@ -841,7 +840,7 @@ fn automatic_lg_rip_prepares_media_even_when_runtime_is_already_active() {
         replies.push(good_response(vec![0; 2048]));
     }
     let mut commands = Vec::new();
-    assert!(
+    assert_eq!(
         prepare_optical_drive_for_rip_with("E:", &CancelToken::new(), |_, mode| {
             assert_eq!(mode, AccessMode::ReadWrite);
             Ok(Replay {
@@ -849,7 +848,8 @@ fn automatic_lg_rip_prepares_media_even_when_runtime_is_already_active() {
                 responses: replies.into_iter().map(Ok).collect(),
             })
         })
-        .unwrap()
+        .unwrap(),
+        DrivePreparation::Prepared
     );
     assert_eq!(&commands[9..], &[0xad, 0x3c, 0x28, 0x28, 0x28, 0x28]);
     let mut out = Vec::new();
@@ -924,7 +924,7 @@ fn linux_sr_device_path_parses_forwards_and_maps_explicit_vs_rip_errors() {
         },
     )
     .unwrap();
-    assert!(!skipped);
+    assert!(!skipped.is_prepared());
 
     let rip_busy = prepare_optical_drive_for_rip_with(
         "/dev/sr0",
@@ -1030,8 +1030,8 @@ fn generic_36_byte_optical_inquiry_skips_auto_prepare_while_truncated_lg_still_r
         },
         &CancelToken::new(),
     )
-    .expect("generic 36-byte optical INQUIRY must return Ok(false) instead of aborting rip");
-    assert!(!prepared);
+    .expect("generic 36-byte optical INQUIRY must return Ok(NotPrepared) instead of aborting rip");
+    assert!(!prepared.is_prepared());
     assert_eq!(commands, [0x12]);
 
     // A truncated 36-byte INQUIRY from a known LG vendor prefix must still be rejected as an

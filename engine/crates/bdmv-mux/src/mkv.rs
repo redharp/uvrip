@@ -18,10 +18,11 @@ use std::io::{Seek, SeekFrom, Write};
 use thiserror::Error;
 
 use crate::ebml::{
-    self, encode_chapters, encode_cues, encode_seek_head, encode_tracks_with_spans,
+    self, encode_chapters, encode_cues, encode_seek_head, encode_tags, encode_tracks_with_spans,
     encode_vint_unknown, encode_void_exact, id, write_ebml_header, write_simple_block_header,
     write_uint, write_vint_size_fixed, write_void_exact, CuePoint, EbmlError, EditionEntry,
-    LacingMode, SeekEntry, SegmentInfo, TrackEntryConfig, TrackType, DEFAULT_TIMESTAMP_SCALE_NS,
+    LacingMode, MatroskaTag, SeekEntry, SegmentInfo, TrackEntryConfig, TrackType,
+    DEFAULT_TIMESTAMP_SCALE_NS,
 };
 
 /// Default maximum cluster duration (2.5 s; safely inside `i16::MAX` ticks at
@@ -56,6 +57,7 @@ pub struct MuxerConfig {
     pub info: SegmentInfo,
     pub tracks: Vec<TrackEntryConfig>,
     pub chapters: Vec<EditionEntry>,
+    pub tags: Vec<MatroskaTag>,
     pub max_cluster_duration_ns: u64,
     pub max_cluster_bytes: u64,
     pub min_keyframe_cluster_ns: u64,
@@ -73,6 +75,7 @@ impl MuxerConfig {
             },
             tracks,
             chapters: Vec::new(),
+            tags: Vec::new(),
             max_cluster_duration_ns: DEFAULT_MAX_CLUSTER_DURATION_NS,
             max_cluster_bytes: DEFAULT_MAX_CLUSTER_BYTES,
             min_keyframe_cluster_ns: DEFAULT_MIN_KEYFRAME_CLUSTER_NS,
@@ -148,6 +151,7 @@ pub struct MatroskaMuxer<W: Write + Seek> {
     cluster_positions: Vec<u64>,
     cues: Vec<CuePoint>,
     chapters: Vec<EditionEntry>,
+    tags: Vec<MatroskaTag>,
     max_end_ns: u64,
     block_header: Vec<u8>,
 }
@@ -170,7 +174,7 @@ impl<W: Write + Seek> MatroskaMuxer<W> {
         writer.write_all(&encode_vint_unknown(8)?)?;
         let segment_data_offset = writer.stream_position()?;
 
-        // 2. Reserved fixed-width SeekHead (4 entries: Info, Tracks, Cues, Chapters)
+        // 2. Reserved fixed-width SeekHead (5 entries: Info, Tracks, Cues, Chapters, Tags)
         let seek_head_file_pos = writer.stream_position()?;
         let placeholder_seek = encode_placeholder_seek_head()?;
         let seek_head_reserved_len = placeholder_seek.len();
@@ -229,6 +233,7 @@ impl<W: Write + Seek> MatroskaMuxer<W> {
             cluster_positions: Vec::new(),
             cues: Vec::new(),
             chapters: config.chapters,
+            tags: config.tags,
             max_end_ns: 0,
             block_header: Vec::new(),
         })
@@ -281,6 +286,11 @@ impl<W: Write + Seek> MatroskaMuxer<W> {
     /// Sets or replaces the `Chapters` editions to emit on [`Self::finish`].
     pub fn set_chapters(&mut self, editions: Vec<EditionEntry>) {
         self.chapters = editions;
+    }
+
+    /// Sets or replaces the `Tags` entries to emit on [`Self::finish`].
+    pub fn set_tags(&mut self, tags: Vec<MatroskaTag>) {
+        self.tags = tags;
     }
 
     /// Streams one unlaced elementary-stream packet into a `Cluster` as a
@@ -405,38 +415,24 @@ impl<W: Write + Seek> MatroskaMuxer<W> {
             Some(pos)
         };
 
+        // Write optional Tags
+        let has_tags = self
+            .tags
+            .iter()
+            .any(|tag| tag.simple_tags.iter().any(|st| !st.name.trim().is_empty()));
+        let tags_rel_pos = if has_tags {
+            let pos = self.writer.stream_position()? - self.segment_data_offset;
+            let tags_bytes = encode_tags(&self.tags)?;
+            self.writer.write_all(&tags_bytes)?;
+            Some(pos)
+        } else {
+            None
+        };
+
         let segment_end_pos = self.writer.stream_position()?;
 
         // Patch SeekHead in-place (padding any unused reserved slots with Void)
-        let mut seek_entries = Vec::with_capacity(4);
-        seek_entries.push(SeekEntry {
-            element_id: id::INFO,
-            segment_position: self.info_rel_pos,
-        });
-        seek_entries.push(SeekEntry {
-            element_id: id::TRACKS,
-            segment_position: self.tracks_rel_pos,
-        });
-        if let Some(pos) = cues_rel_pos {
-            seek_entries.push(SeekEntry {
-                element_id: id::CUES,
-                segment_position: pos,
-            });
-        }
-        if let Some(pos) = chapters_rel_pos {
-            seek_entries.push(SeekEntry {
-                element_id: id::CHAPTERS,
-                segment_position: pos,
-            });
-        }
-        let mut seek_head_bytes = encode_seek_head(&seek_entries)?;
-        if seek_head_bytes.len() < self.seek_head_reserved_len {
-            let pad = self.seek_head_reserved_len - seek_head_bytes.len();
-            write_void_exact(&mut seek_head_bytes, pad)?;
-        }
-        debug_assert_eq!(seek_head_bytes.len(), self.seek_head_reserved_len);
-        self.writer.seek(SeekFrom::Start(self.seek_head_file_pos))?;
-        self.writer.write_all(&seek_head_bytes)?;
+        self.patch_seek_head(cues_rel_pos, chapters_rel_pos, tags_rel_pos)?;
 
         // Patch Info.Duration in-place
         let duration_scaled = (self.max_end_ns as f64) / (self.timestamp_scale_ns as f64);
@@ -512,6 +508,50 @@ impl<W: Write + Seek> MatroskaMuxer<W> {
         self.writer.seek(SeekFrom::Start(end_pos))?;
         Ok(())
     }
+
+    fn patch_seek_head(
+        &mut self,
+        cues_rel_pos: Option<u64>,
+        chapters_rel_pos: Option<u64>,
+        tags_rel_pos: Option<u64>,
+    ) -> Result<(), MkvError> {
+        let mut seek_entries = Vec::with_capacity(5);
+        seek_entries.push(SeekEntry {
+            element_id: id::INFO,
+            segment_position: self.info_rel_pos,
+        });
+        seek_entries.push(SeekEntry {
+            element_id: id::TRACKS,
+            segment_position: self.tracks_rel_pos,
+        });
+        if let Some(pos) = cues_rel_pos {
+            seek_entries.push(SeekEntry {
+                element_id: id::CUES,
+                segment_position: pos,
+            });
+        }
+        if let Some(pos) = chapters_rel_pos {
+            seek_entries.push(SeekEntry {
+                element_id: id::CHAPTERS,
+                segment_position: pos,
+            });
+        }
+        if let Some(pos) = tags_rel_pos {
+            seek_entries.push(SeekEntry {
+                element_id: id::TAGS,
+                segment_position: pos,
+            });
+        }
+        let mut seek_head_bytes = encode_seek_head(&seek_entries)?;
+        if seek_head_bytes.len() < self.seek_head_reserved_len {
+            let pad = self.seek_head_reserved_len - seek_head_bytes.len();
+            write_void_exact(&mut seek_head_bytes, pad)?;
+        }
+        debug_assert_eq!(seek_head_bytes.len(), self.seek_head_reserved_len);
+        self.writer.seek(SeekFrom::Start(self.seek_head_file_pos))?;
+        self.writer.write_all(&seek_head_bytes)?;
+        Ok(())
+    }
 }
 
 fn validate_config(config: &MuxerConfig) -> Result<HashMap<u64, usize>, MkvError> {
@@ -559,6 +599,10 @@ fn encode_placeholder_seek_head() -> Result<Vec<u8>, EbmlError> {
         },
         SeekEntry {
             element_id: id::CHAPTERS,
+            segment_position: 0,
+        },
+        SeekEntry {
+            element_id: id::TAGS,
             segment_position: 0,
         },
     ])

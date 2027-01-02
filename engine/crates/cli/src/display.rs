@@ -1,11 +1,12 @@
 //! Interactive reports. Only the renderer supplies terminal controls.
+use std::fmt::Write as _;
 use std::path::Path;
 
-use uvrip_domain::{CompatibilityInfo, DriveInfo};
+use uvrip_domain::{CompatibilityInfo, DiscType, DriveInfo};
 use uvrip_mkv_verify::{TrackKind, VerifyIssue, VerifyReport};
 
 use crate::diagnostics::{clock, size};
-use crate::protocol::{ScanOutput, TrackInfo};
+use crate::protocol::{RipOutput, ScanOutput, TrackInfo};
 
 const ACCENT: &str = "1;38;5;118";
 const BOLD: &str = "1";
@@ -124,7 +125,19 @@ impl Report {
                 "" => "und",
                 code => code,
             };
-            let stream = format!("{} {language} {}", track.pid, track.codec);
+            let mut stream = format!("{} {language} {}", track.pid, track.codec);
+            if let Some(channels) = track.channels.as_deref().filter(|s| !s.trim().is_empty()) {
+                stream.push(' ');
+                stream.push_str(channels);
+            }
+            if let Some(hz) = track.sample_rate_hz {
+                stream.push(' ');
+                if hz % 1000 == 0 {
+                    let _ = write!(stream, "{}kHz", hz / 1000);
+                } else {
+                    let _ = write!(stream, "{hz}Hz");
+                }
+            }
             if !line.is_empty() {
                 if prefix.len() + line.len() + 5 + stream.len() > self.width {
                     self.row(&prefix, MUTED, &line);
@@ -194,10 +207,85 @@ pub(crate) fn drives(drives: &[DriveInfo], color: bool, width: usize, mock: bool
     report.text
 }
 
+fn render_scan_disc_type_fields(report: &mut Report, output: &ScanOutput) {
+    match output.disc_type {
+        Some(DiscType::BdAudio) => {
+            report.field("Type", "Pure Audio Blu-ray");
+            if let Some(artist) = output.album.as_ref().and_then(|a| a.artist.as_deref()) {
+                report.field("Artist", artist);
+            }
+        }
+        Some(DiscType::Sacd) => {
+            report.field("Type", "Super Audio CD (SACD)");
+            if let Some(album) = output.album.as_ref() {
+                if let Some(artist) = album.artist.as_deref() {
+                    report.field("Artist", artist);
+                }
+                if let Some(catalog) = album.catalog_number.as_deref() {
+                    report.field("Catalog", catalog);
+                }
+            }
+        }
+        Some(DiscType::Cdda) => {
+            report.field("Type", "Audio CD (CD-DA)");
+            if let Some(album) = &output.album {
+                if let Some(artist) = album.artist.as_deref() {
+                    report.field("Artist", artist);
+                }
+                if let Some(mb) = album.musicbrainz_discid.as_deref() {
+                    report.field("DiscID", mb);
+                }
+                if let Some(ctdb) = album.ctdb_tocid.as_deref() {
+                    report.field("CTDB", ctdb);
+                }
+            }
+        }
+        Some(DiscType::Dvda) => {
+            report.field("Type", "DVD-Audio");
+        }
+        _ => {}
+    }
+}
+
+fn render_scan_disc_type_notes(report: &mut Report, output: &ScanOutput, has_tracks: bool) {
+    if has_tracks
+        && !matches!(
+            output.disc_type,
+            Some(DiscType::Sacd | DiscType::Dvda | DiscType::Cdda)
+        )
+    {
+        report.note("Select tracks by PID with --audio-pids or --subtitle-pids.");
+    }
+    match output.disc_type {
+        Some(DiscType::BdAudio) => {
+            report.note(
+                "Pure Audio Blu-ray detected. Add --audio-only or --audio-format flac --split-chapters for audio output.",
+            );
+        }
+        Some(DiscType::Dvda) => {
+            report.note(
+                "DVD-Audio detected. Use --audio-format flac, wav, or mka (and --cppm-keys for CPPM discs).",
+            );
+        }
+        Some(DiscType::Sacd) => {
+            report.note(
+                "SACD detected. Choose --audio-format dsf, dff, flac, wav or iso and --sacd-area stereo|multichannel.",
+            );
+        }
+        Some(DiscType::Cdda) => {
+            report.note(
+                "Audio CD (CD-DA) detected. Add --secure, --read-offset <n>, --deemphasize, or --decode-hdcd for archival ripping.",
+            );
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn scan(device: &str, output: &ScanOutput, color: bool, width: usize) -> String {
     let mut report = Report::new(&count(output.titles.len(), "title"), color, width);
     report.gap();
     report.field("Disc", output.disc_name.as_deref().unwrap_or_default());
+    render_scan_disc_type_fields(&mut report, output);
     report.field("Source", device);
     report.gap();
     if output.titles.is_empty() {
@@ -273,9 +361,7 @@ pub(crate) fn scan(device: &str, output: &ScanOutput, color: bool, width: usize)
         BOLD,
         &format!("uvrip rip --device {source} --title {index} --output ./rips"),
     );
-    if has_tracks {
-        report.note("Select tracks by PID with --audio-pids or --subtitle-pids.");
-    }
+    render_scan_disc_type_notes(&mut report, output, has_tracks);
     report.text
 }
 
@@ -323,6 +409,63 @@ pub(crate) fn rip(path: &Path, color: bool, width: usize, mock: bool) -> String 
     } else {
         let file = example_arg(path.to_str().unwrap_or_default(), "<path>");
         report.row("  Next  ", BOLD, &format!("uvrip verify-mkv {file}"));
+    }
+    report.text
+}
+
+pub(crate) fn rip_detailed(output: &RipOutput, color: bool, width: usize, mock: bool) -> String {
+    if output.outputs.is_empty() && output.dr_report_path.is_none() && output.album_dr.is_none() {
+        return rip(&output.path, color, width, mock);
+    }
+    let label = if mock {
+        "Mock audio rip"
+    } else {
+        "Audio rip complete"
+    };
+    let mut report = Report::new(label, color, width);
+    report.gap();
+    report.field("Saved to", &output.path.to_string_lossy());
+    report.field("Tracks", &count(output.outputs.len(), "track"));
+    if let Some(dr) = output.album_dr {
+        report.field("Album DR", &format!("DR{dr}"));
+    }
+    if let Some(dr_path) = &output.dr_report_path {
+        report.field("DR report", &dr_path.to_string_lossy());
+    }
+    if let Some(cue_path) = &output.cue_path {
+        report.field("CUE sheet", &cue_path.to_string_lossy());
+    }
+    if let Some(log_path) = &output.log_path {
+        report.field("Rip log", &log_path.to_string_lossy());
+    }
+    if !output.outputs.is_empty() {
+        report.gap();
+        for entry in &output.outputs {
+            let duration_secs = entry.duration_ns.saturating_add(500_000_000) / 1_000_000_000;
+            let mut details = format!("{}  {}", entry.codec, clock(duration_secs));
+            if let Some(dr) = entry.dr14 {
+                let _ = write!(details, "  DR{dr}");
+            }
+            if let Some(lufs) = entry.loudness_lufs {
+                let _ = write!(details, "  {lufs:.1} LUFS");
+            }
+            if let Some(tp) = entry.true_peak_dbtp {
+                let _ = write!(details, "  {tp:+.1} dBTP");
+            }
+            let prefix = format!("  {:02}  ", entry.track_number);
+            report.row(&prefix, BOLD, &format!("{}  ({details})", entry.title));
+        }
+    }
+    if !mock && output.outputs.len() == 1 {
+        let single_path = Path::new(&output.outputs[0].path);
+        if single_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mka") || ext.eq_ignore_ascii_case("mkv"))
+        {
+            report.gap();
+            let file = example_arg(&output.outputs[0].path, "<path>");
+            report.row("  Next  ", BOLD, &format!("uvrip verify-mkv {file}"));
+        }
     }
     report.text
 }
@@ -540,7 +683,7 @@ fn issue_text(issue: &VerifyIssue) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::TitleTracks;
+    use crate::protocol::{AlbumInfo, TitleTracks};
     use uvrip_domain::TitleInfo;
 
     fn sample_scan() -> ScanOutput {
@@ -564,6 +707,7 @@ mod tests {
                         pid: 4352,
                         language: "fra".into(),
                         codec: "TrueHD".into(),
+                        ..TrackInfo::default()
                     }],
                     subtitles: vec![TrackInfo {
                         pid: 4608,
@@ -573,6 +717,8 @@ mod tests {
                 },
             )]
             .into(),
+            disc_type: None,
+            album: None,
         }
     }
 
@@ -617,6 +763,7 @@ mod tests {
             pid: 4353,
             language: "deu".into(),
             codec: "DTS-HD MA".into(),
+            ..TrackInfo::default()
         });
         output.titles[0].playlist = "a\x1b[2J\n".into();
         output.titles[0].selected = false;
@@ -745,6 +892,7 @@ mod tests {
                 },
                 VerifyIssue::IssueLimitReached,
             ],
+            tags: vec![],
         };
         let text = verify(Path::new("film.mkv"), &report, false, 48);
         assert!(text.lines().all(|line| line.len() <= 48));
@@ -758,5 +906,91 @@ mod tests {
         ] {
             assert!(words.contains(value), "{words}");
         }
+    }
+
+    #[test]
+    fn pure_audio_scan_and_detailed_audio_rip_display_metrics_and_tracks() {
+        use crate::protocol::AudioOutputEntry;
+        let mut scan_out = sample_scan();
+        scan_out.disc_type = Some(DiscType::BdAudio);
+        scan_out.album = Some(AlbumInfo {
+            title: Some("Pure Album".into()),
+            artist: Some("The Quartet".into()),
+            catalog_number: None,
+            chapters: std::collections::BTreeMap::new(),
+            ..AlbumInfo::default()
+        });
+        scan_out.tracks.get_mut(&7).unwrap().audio[0].channels = Some("2.0".into());
+        scan_out.tracks.get_mut(&7).unwrap().audio[0].sample_rate_hz = Some(96_000);
+        let scan_text = scan("/dev/sr0", &scan_out, false, 80);
+        let scan_words = scan_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(scan_text.contains("Pure Audio Blu-ray"));
+        assert!(scan_text.contains("The Quartet"));
+        assert!(scan_text.contains("4352 fra TrueHD 2.0 96kHz"));
+        assert!(scan_words.contains("--audio-format flac --split-chapters"));
+
+        let rip_out = RipOutput {
+            path: Path::new("./album").to_path_buf(),
+            outputs: vec![
+                AudioOutputEntry {
+                    path: "./album/01 - Overture.flac".into(),
+                    track_number: 1,
+                    title: "Overture".into(),
+                    codec: "FLAC".into(),
+                    duration_ns: 185_000_000_000,
+                    sha256: "0".repeat(64),
+                    dr14: Some(13),
+                    loudness_lufs: Some(-15.4),
+                    true_peak_dbtp: Some(-0.6),
+                    ..AudioOutputEntry::default()
+                },
+                AudioOutputEntry {
+                    path: "./album/02 - Finale.flac".into(),
+                    track_number: 2,
+                    title: "Finale".into(),
+                    codec: "FLAC".into(),
+                    duration_ns: 240_000_000_000,
+                    sha256: "1".repeat(64),
+                    dr14: Some(11),
+                    loudness_lufs: Some(-14.1),
+                    true_peak_dbtp: Some(-0.3),
+                    ..AudioOutputEntry::default()
+                },
+            ],
+            dr_report_path: Some(Path::new("./album/dr.txt").to_path_buf()),
+            album_dr: Some(12),
+            cue_path: None,
+            log_path: None,
+        };
+        let rip_text = rip_detailed(&rip_out, false, 90, false);
+        assert!(rip_text.contains("Audio rip complete"));
+        assert!(rip_text.contains("2 tracks"));
+        assert!(rip_text.contains("DR12"));
+        assert!(rip_text.contains("./album/dr.txt"));
+        assert!(rip_text.contains("Overture"));
+        assert!(rip_text.contains("DR13"));
+        assert!(rip_text.contains("-15.4 LUFS"));
+        assert!(rip_text.contains("-0.6 dBTP"));
+        assert!(!rip_text.contains("verify-mkv"));
+    }
+
+    #[test]
+    fn sacd_scan_display_omits_bluray_pid_hint() {
+        // Regression: SACD scans must not print Blu-ray --audio-pids/--subtitle-pids guidance.
+        let mut scan_out = sample_scan();
+        scan_out.disc_type = Some(DiscType::Sacd);
+        scan_out.album = Some(AlbumInfo {
+            title: Some("Synthetic Sessions".into()),
+            artist: Some("The Test Quartet".into()),
+            catalog_number: Some("UVR-SACD-001".into()),
+            chapters: std::collections::BTreeMap::new(),
+            ..AlbumInfo::default()
+        });
+        let text = scan("sacd://192.168.1.50:2002", &scan_out, false, 80);
+        assert!(text.contains("Super Audio CD (SACD)"));
+        assert!(text.contains("UVR-SACD-001"));
+        assert!(text.contains("SACD detected."));
+        assert!(!text.contains("--audio-pids"));
+        assert!(!text.contains("--subtitle-pids"));
     }
 }

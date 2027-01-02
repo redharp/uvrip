@@ -11,10 +11,53 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uvrip_audio_dsp::dsd::{DsdCutoffKhz, DsdGainMode, DsdPcmRate};
 use uvrip_domain::{
-    drive_id, CompatibilityInfo, DriveInfo, TitleInfo, TrackDescriptor, TrackSelectionPolicy,
+    drive_id, AudioOutputFormat, CompatibilityInfo, DiscType, DriveInfo, TitleInfo,
+    TrackDescriptor, TrackSelectionPolicy, VideoMode,
 };
+use uvrip_sacd::SacdAreaSlot;
 use uvrip_transport::ReadProfile;
+
+/// Discrete CLI DSD -> PCM gain selection convertible to [`DsdGainMode`] while
+/// preserving `Eq` on [`RipRequest`] and [`crate::args::Command`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsdGainChoice {
+    #[default]
+    Auto,
+    ZeroDb,
+    PlusThreeDb,
+    PlusSixDb,
+}
+
+impl DsdGainChoice {
+    #[must_use]
+    pub fn into_gain_mode(self) -> DsdGainMode {
+        match self {
+            Self::Auto => DsdGainMode::default(),
+            Self::ZeroDb => DsdGainMode::ZeroDb,
+            Self::PlusThreeDb => DsdGainMode::PlusThreeDb,
+            Self::PlusSixDb => DsdGainMode::PlusSixDb,
+        }
+    }
+}
+
+impl std::str::FromStr for DsdGainChoice {
+    type Err = EngineError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "0" | "0db" => Ok(Self::ZeroDb),
+            "3" | "+3" | "3db" | "+3db" => Ok(Self::PlusThreeDb),
+            "6" | "+6" | "6db" | "+6db" => Ok(Self::PlusSixDb),
+            _ => Err(EngineError::InvalidArguments(format!(
+                "invalid --dsd-gain value '{s}' (expected auto, 0, 3, or 6)"
+            ))),
+        }
+    }
+}
 
 /// NDJSON wire protocol version emitted in framed responses.
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -173,6 +216,62 @@ pub struct TrackInfo {
     /// ISO 639-2 code from the playlist, empty when the disc gives none.
     #[serde(default)]
     pub language: String,
+    /// Channel presentation layout decoded from MPLS STN `format_byte` (e.g. `"2.0"`, `"5.1/7.1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<String>,
+    /// Audio sampling rate in Hz decoded from MPLS STN `format_byte` (`48_000`, `96_000`, `192_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+}
+
+/// Chapter or CD-DA track entry metadata for Pure Audio Blu-ray and CD-DA discs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AlbumChapterInfo {
+    /// Zero-based chapter or track index.
+    pub index: u32,
+    pub start_ns: u64,
+    pub duration_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_emphasis: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pregap_sectors: Option<u32>,
+}
+
+/// Album-level metadata detected on Pure Audio Blu-ray, Red Book CD-DA, or SACD discs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AlbumInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_number: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chapters: BTreeMap<u32, Vec<AlbumChapterInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcn: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_cd_extra: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub htoa_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub htoa_sectors: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_emphasis_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub musicbrainz_discid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctdb_tocid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cddb_discid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuraterip_lookup_key: Option<String>,
 }
 
 /// Audio and subtitle streams of one scanned title, in playlist order.
@@ -201,6 +300,12 @@ pub struct ScanResultFrame {
     /// Streams per title index. Absent from engines that predate track listing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tracks: BTreeMap<u32, TitleTracks>,
+    /// Classified media type when specialized disc detection triggers (e.g. `bd_audio`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_type: Option<DiscType>,
+    /// Album metadata populated for Pure Audio Blu-ray discs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<AlbumInfo>,
 }
 
 impl ScanResultFrame {
@@ -223,12 +328,41 @@ impl ScanResultFrame {
             selection_ids: BTreeMap::new(),
             supports_playlist: false,
             tracks: BTreeMap::new(),
+            disc_type: None,
+            album: None,
         }
     }
 }
 
+/// Per-track output entry included in `RipResultFrame` for extracted audio rips.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AudioOutputEntry {
+    pub path: String,
+    pub track_number: u32,
+    pub title: String,
+    pub codec: String,
+    pub duration_ns: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dr14: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_lufs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_peak_dbtp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_crc32: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuraterip_v1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuraterip_v2: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_emphasis: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hdcd: bool,
+}
+
 /// Terminal NDJSON result frame for `rip --json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RipResultFrame {
     pub v: u8,
     #[serde(rename = "type")]
@@ -236,6 +370,16 @@ pub struct RipResultFrame {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_profile: Option<ReadProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<AudioOutputEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dr_report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_dr: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
 }
 
 impl RipResultFrame {
@@ -246,6 +390,36 @@ impl RipResultFrame {
             kind: "result".to_string(),
             path: path.into(),
             read_profile: None,
+            outputs: Vec::new(),
+            dr_report_path: None,
+            album_dr: None,
+            cue_path: None,
+            log_path: None,
+        }
+    }
+
+    /// Builds a terminal rip result frame from a detailed [`RipOutput`].
+    #[must_use]
+    pub fn from_rip_output(output: &RipOutput) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            kind: "result".to_string(),
+            path: output.path.to_string_lossy().into_owned(),
+            read_profile: None,
+            outputs: output.outputs.clone(),
+            dr_report_path: output
+                .dr_report_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            album_dr: output.album_dr,
+            cue_path: output
+                .cue_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            log_path: output
+                .log_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
         }
     }
 
@@ -379,6 +553,8 @@ impl CancelToken {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanOptions {
     pub mock_titles: Option<u32>,
+    /// Allow `sacd://` TCP:2002 LAN scans to connect to non-LAN / public IP addresses.
+    pub allow_non_lan: bool,
 }
 
 /// Output of `EngineBackend::scan_with_metadata`.
@@ -388,15 +564,20 @@ pub struct ScanOutput {
     pub titles: Vec<TitleInfo>,
     pub selection_ids: BTreeMap<u32, String>,
     pub tracks: BTreeMap<u32, TitleTracks>,
+    pub disc_type: Option<DiscType>,
+    pub album: Option<AlbumInfo>,
 }
 
 /// Parameters for `EngineBackend::rip`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RipRequest {
     pub device: String,
     pub title_index: u32,
     pub output_dir: PathBuf,
     pub keydb: Option<PathBuf>,
+    /// Optional BYO CPPM key file for protected DVD-Audio discs (`--cppm-keys` / `UVRIP_CPPM_KEYS`).
+    pub cppm_keys: Option<PathBuf>,
     /// Canonical playlist filename from scan. Requires the matching selection ID.
     pub playlist: Option<String>,
     pub expected_selection: Option<String>,
@@ -407,6 +588,70 @@ pub struct RipRequest {
     pub subtitle_pids: Option<BTreeSet<u16>>,
     /// Optional explicit SCSI optical read profile (`None` preserves default behavior).
     pub read_profile: Option<ReadProfile>,
+    /// Video track retention mode (`All` by default; `None` for audio-only rips).
+    pub video_mode: VideoMode,
+    /// Optional target audio output container/encoding format.
+    pub audio_format: Option<AudioOutputFormat>,
+    /// Split extracted audio into one file per MPLS chapter.
+    pub split_chapters: bool,
+    /// Optional album title tag override.
+    pub album_title: Option<String>,
+    /// Optional artist tag override.
+    pub artist: Option<String>,
+    /// Optional explicit SACD area override (`stereo` or `multichannel`).
+    pub sacd_area: Option<SacdAreaSlot>,
+    /// Target PCM sample rate for SACD DSD -> FLAC/WAV conversion.
+    pub pcm_rate: DsdPcmRate,
+    /// Ultrasonic low-pass cutoff (kHz) for SACD DSD -> PCM decimation.
+    pub dsd_cutoff: DsdCutoffKhz,
+    /// DSD -> PCM gain calibration mode (`auto`, `0`, `3`, `6`).
+    pub dsd_gain: DsdGainChoice,
+    /// Allow `sacd://` TCP:2002 connections to non-LAN / public IP addresses.
+    pub allow_non_lan: bool,
+    /// CD-DA drive read sample offset (signed stereo samples, default `0`).
+    pub read_offset: i32,
+    /// Enable CD-DA secure multi-pass verification mode with cache defeat.
+    pub secure: bool,
+    /// Enable opt-in CD-DA C2 error pointer inspection.
+    pub use_c2: bool,
+    /// Emit a companion 24-bit de-emphasized copy when CD-DA pre-emphasis is detected.
+    pub deemphasize: bool,
+    /// Emit a companion 24-bit HDCD-decoded copy when CD-DA HDCD packets are detected.
+    pub decode_hdcd: bool,
+    /// Explicit `.cue` sheet setting (`None` defaults to `true` for CD-DA).
+    pub write_cue: Option<bool>,
+}
+
+/// Detailed output returned by `EngineBackend::rip_detailed`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RipOutput {
+    /// Primary output file path (or output directory for multi-file chapter splits).
+    pub path: PathBuf,
+    /// Per-track output metadata populated by audio extraction rips.
+    pub outputs: Vec<AudioOutputEntry>,
+    /// Optional path to generated archival `dr.txt` report.
+    pub dr_report_path: Option<PathBuf>,
+    /// Optional official album average DR14 score.
+    pub album_dr: Option<u8>,
+    /// Optional path to generated CD-DA `.cue` sheet.
+    pub cue_path: Option<PathBuf>,
+    /// Optional path to generated archival CD-DA `.log` report.
+    pub log_path: Option<PathBuf>,
+}
+
+impl RipOutput {
+    /// Wraps a single output path with no auxiliary audio track metadata.
+    #[must_use]
+    pub const fn from_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            outputs: Vec::new(),
+            dr_report_path: None,
+            album_dr: None,
+            cue_path: None,
+            log_path: None,
+        }
+    }
 }
 
 /// Backend interface implemented by mock fixtures now and native BDMV/transport engines later.
@@ -434,6 +679,8 @@ pub trait EngineBackend {
             titles,
             selection_ids: BTreeMap::new(),
             tracks: BTreeMap::new(),
+            disc_type: None,
+            album: None,
         })
     }
 
@@ -444,7 +691,25 @@ pub trait EngineBackend {
         on_progress: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
     ) -> Result<PathBuf, EngineError>;
 
+    fn rip_detailed(
+        &self,
+        request: &RipRequest,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
+    ) -> Result<RipOutput, EngineError> {
+        self.rip(request, cancel, on_progress)
+            .map(RipOutput::from_path)
+    }
+
     fn compatibility(&self, device: &str) -> Result<CompatibilityInfo, EngineError>;
+
+    fn compatibility_with_options(
+        &self,
+        device: &str,
+        _allow_non_lan: bool,
+    ) -> Result<CompatibilityInfo, EngineError> {
+        self.compatibility(device)
+    }
 }
 
 /// Deterministic fixture backend for CLI wire-contract verification and offline integration.
@@ -599,14 +864,28 @@ impl EngineBackend for MockBackend {
             .track_policy
             .select_subtitle_tracks(&subtitle_tracks);
 
-        let filename = format!("title_{:02}.mkv", request.title_index);
+        let (filename, payload) = if request.video_mode == VideoMode::None {
+            let ext = request
+                .audio_format
+                .map_or("mka", AudioOutputFormat::extension);
+            (
+                format!("title_{:02}.{ext}", request.title_index),
+                format!(
+                    "UVRIP-MOCK-AUDIO device={} title={} format={ext} audio={kept_audio:?}\n",
+                    request.device, request.title_index
+                ),
+            )
+        } else {
+            (
+                format!("title_{:02}.mkv", request.title_index),
+                format!(
+                    "UVRIP-MOCK-MKV device={} title={} audio={kept_audio:?} subtitles={kept_subs:?}\n",
+                    request.device, request.title_index
+                ),
+            )
+        };
         let partial_path = request.output_dir.join(format!("{filename}.partial"));
         let final_path = request.output_dir.join(&filename);
-
-        let payload = format!(
-            "UVRIP-MOCK-MKV device={} title={} audio={:?} subtitles={:?}\n",
-            request.device, request.title_index, kept_audio, kept_subs
-        );
         fs::write(&partial_path, payload.as_bytes()).map_err(|err| {
             EngineError::MuxError(format!(
                 "failed to write staging file {}: {err}",
@@ -661,6 +940,116 @@ mod tests {
         });
         let frame: ScanResultFrame = serde_json::from_value(legacy.clone()).unwrap();
         assert!(!frame.supports_playlist);
+        assert_eq!(frame.disc_type, None);
+        assert_eq!(frame.album, None);
         assert_eq!(serde_json::to_value(frame).unwrap(), legacy);
+    }
+
+    #[test]
+    fn legacy_track_info_and_rip_result_frames_roundtrip_without_new_optional_fields() {
+        let legacy_track = serde_json::json!({
+            "pid": 4352,
+            "codec": "TrueHD",
+            "language": "eng"
+        });
+        let track: TrackInfo = serde_json::from_value(legacy_track.clone()).unwrap();
+        assert_eq!(track.channels, None);
+        assert_eq!(track.sample_rate_hz, None);
+        assert_eq!(serde_json::to_value(&track).unwrap(), legacy_track);
+
+        let legacy_rip = serde_json::json!({
+            "v": 1,
+            "type": "result",
+            "path": "/tmp/rips/title_00.mkv"
+        });
+        let rip: RipResultFrame = serde_json::from_value(legacy_rip.clone()).unwrap();
+        assert_eq!(rip.outputs, Vec::new());
+        assert_eq!(rip.dr_report_path, None);
+        assert_eq!(rip.album_dr, None);
+        assert_eq!(serde_json::to_value(&rip).unwrap(), legacy_rip);
+    }
+
+    #[test]
+    fn extended_bd_audio_scan_and_rip_frames_serialize_and_deserialize_losslessly() {
+        let mut chapters = BTreeMap::new();
+        chapters.insert(
+            0,
+            vec![
+                AlbumChapterInfo {
+                    index: 0,
+                    start_ns: 0,
+                    duration_ns: 180_000_000_000,
+                    title: Some("Opening".to_owned()),
+                    ..AlbumChapterInfo::default()
+                },
+                AlbumChapterInfo {
+                    index: 1,
+                    start_ns: 180_000_000_000,
+                    duration_ns: 210_000_000_000,
+                    title: None,
+                    ..AlbumChapterInfo::default()
+                },
+            ],
+        );
+        let mut scan = ScanResultFrame::with_disc_name(Some("Pure Album".to_owned()), vec![]);
+        scan.disc_type = Some(DiscType::BdAudio);
+        scan.album = Some(AlbumInfo {
+            title: Some("Pure Album".to_owned()),
+            artist: Some("The Band".to_owned()),
+            catalog_number: None,
+            chapters,
+            ..AlbumInfo::default()
+        });
+        scan.tracks.insert(
+            0,
+            TitleTracks {
+                audio: vec![TrackInfo {
+                    pid: 4352,
+                    codec: "LPCM".to_owned(),
+                    language: "eng".to_owned(),
+                    channels: Some("2.0".to_owned()),
+                    sample_rate_hz: Some(96_000),
+                }],
+                subtitles: Vec::new(),
+            },
+        );
+        let scan_val = serde_json::to_value(&scan).unwrap();
+        assert_eq!(scan_val["disc_type"], "bd_audio");
+        assert_eq!(scan_val["album"]["artist"], "The Band");
+        assert_eq!(scan_val["tracks"]["0"]["audio"][0]["channels"], "2.0");
+        assert_eq!(
+            scan_val["tracks"]["0"]["audio"][0]["sample_rate_hz"],
+            96_000
+        );
+        assert!(scan_val["album"]["chapters"]["0"][1].get("title").is_none());
+        let decoded_scan: ScanResultFrame = serde_json::from_value(scan_val).unwrap();
+        assert_eq!(decoded_scan, scan);
+
+        let rip_out = RipOutput {
+            path: PathBuf::from("/tmp/album"),
+            outputs: vec![AudioOutputEntry {
+                path: "/tmp/album/01 - Opening.flac".to_owned(),
+                track_number: 1,
+                title: "Opening".to_owned(),
+                codec: "FLAC".to_owned(),
+                duration_ns: 180_000_000_000,
+                sha256: "a".repeat(64),
+                dr14: Some(12),
+                loudness_lufs: Some(-14.2),
+                true_peak_dbtp: Some(-0.8),
+                ..AudioOutputEntry::default()
+            }],
+            dr_report_path: Some(PathBuf::from("/tmp/album/dr.txt")),
+            album_dr: Some(12),
+            cue_path: None,
+            log_path: None,
+        };
+        let rip_frame = RipResultFrame::from_rip_output(&rip_out);
+        let rip_val = serde_json::to_value(&rip_frame).unwrap();
+        assert_eq!(rip_val["album_dr"], 12);
+        assert_eq!(rip_val["dr_report_path"], "/tmp/album/dr.txt");
+        assert_eq!(rip_val["outputs"][0]["dr14"], 12);
+        let decoded_rip: RipResultFrame = serde_json::from_value(rip_val).unwrap();
+        assert_eq!(decoded_rip, rip_frame);
     }
 }

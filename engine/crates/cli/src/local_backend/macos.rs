@@ -2,15 +2,15 @@
 //! Keep the grant across selection checks, setup and the handoff to the reader.
 #[cfg(target_os = "macos")]
 use super::{
-    canonical_drive_key, is_bdmv_directory, rip_bdmv_source, DirBdmvCatalog, Path, PathBuf,
-    RipCoordinator,
+    canonical_drive_key, dvda, is_bdmv_directory, rip_bdmv_source_detailed,
+    rip_optical_dvda_source, DirBdmvCatalog, Path, RipCoordinator, RipOutput,
 };
 #[cfg(not(target_os = "macos"))]
 use super::{canonical_drive_key, Path};
 use super::{
     checked_disc_context, io, map_optical_open_error,
-    open_optical_udf_catalog_from_optical_transport, prepare_with_progress,
-    verify_reconnected_disc, CancelToken, DriveKey, Duration, EngineError, Instant, ProgressFrame,
+    open_optical_udf_medium_from_optical_transport, prepare_with_progress, verify_reconnected_disc,
+    CancelToken, DriveKey, Duration, EngineError, Instant, OpticalUdfMedium, ProgressFrame,
     ProtocolError, ReadProfile, RipDrive, RipRequest, ScsiOpticalTransport, ScsiTransport,
 };
 use uvrip_diag::{event, Level};
@@ -203,13 +203,18 @@ impl Session<'_> {
             let probe =
                 ScsiOpticalTransport::from_transport(Probe(&mut transport), self.profile.command)
                     .map_err(|err| map_optical_open_error(device, &err))?;
-            let source = open_optical_udf_catalog_from_optical_transport(
+            match open_optical_udf_medium_from_optical_transport(
                 probe,
                 device,
                 self.profile,
                 Some(self.cancel),
-            )?;
-            checked_disc_context(&source, self.request, self.cancel)?
+                false,
+            )? {
+                OpticalUdfMedium::Bdmv(source) => {
+                    checked_disc_context(source.as_ref(), self.request, self.cancel)?
+                }
+                OpticalUdfMedium::Dvda(_) => false,
+            }
         };
         let drive = if needs_setup {
             Some(prepare_with_progress(device, 0.0, on_progress, || {
@@ -293,8 +298,8 @@ fn reconnect_single_attempt<T: ScsiTransport<Error = io::Error>>(
     }
     if spec.needs_prepare {
         let prep_started = Instant::now();
-        match crate::drive_commands::prepare_connected_drive(&mut transport, cancel) {
-            Ok(true) => {
+        match crate::drive_commands::reprepare_connected_drive(&mut transport, cancel) {
+            Ok(prep) if prep.is_prepared() => {
                 event!(
                     Level::Info,
                     "drive_reprepared",
@@ -303,7 +308,7 @@ fn reconnect_single_attempt<T: ScsiTransport<Error = io::Error>>(
                     elapsed_ms = prep_started.elapsed().as_millis() as u64,
                 );
             }
-            Ok(false) => {
+            Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("{target} could not be prepared again"),
@@ -417,6 +422,7 @@ fn reconnect_single_session<T: ScsiTransport<Error = io::Error>>(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_lines)]
 pub(super) fn rip(
     coordinator: &RipCoordinator,
     path: &Path,
@@ -425,9 +431,12 @@ pub(super) fn rip(
     request: &RipRequest,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(ProgressFrame) -> Result<(), ProtocolError>,
-) -> Result<PathBuf, EngineError> {
+) -> Result<RipOutput, EngineError> {
     let key = canonical_drive_key(Path::new(device));
-    let mounted = if is_bdmv_directory(path) {
+    let is_dvda_mount = uvrip_dvda::resolve_audio_ts_dir(path).is_some();
+    let mounted = if is_dvda_mount {
+        Some(false)
+    } else if is_bdmv_directory(path) {
         Some(checked_disc_context(
             &DirBdmvCatalog::open(path)?,
             request,
@@ -444,19 +453,24 @@ pub(super) fn rip(
     } else {
         AccessMode::ReadWrite
     };
-    let native = match NativeScsiDevice::open(device, mode) {
+    let mut native = match NativeScsiDevice::open(device, mode) {
         Ok(native) => native,
         // Preserve mounted reads on disk images (InvalidInput) and optical drives
         // without SCSI task support (Unsupported). For optical services, require
         // the original mount to still resolve to the same optical service.
         Err(err) if should_fallback_macos_mounted_open(&err, mounted.is_some(), &key, path) => {
+            if is_dvda_mount {
+                let source = uvrip_dvda::DirDvdaSource::open(path)
+                    .map_err(|dvda_err| EngineError::ReadError(dvda_err.to_string()))?;
+                return dvda::rip_dvda_source(&source, request, cancel, on_progress);
+            }
             let source = DirBdmvCatalog::open(path)?;
             let fallback_key = if matches!(key, DriveKey::MacOsRegistry { .. }) {
                 key
             } else {
                 canonical_drive_key(source.bdmv_root())
             };
-            return rip_bdmv_source(
+            return rip_bdmv_source_detailed(
                 &source,
                 fallback_key,
                 request,
@@ -471,6 +485,55 @@ pub(super) fn rip(
         .registry_selector()
         .unwrap_or_else(|| device.to_owned());
     let adapter_limits = native.adapter_limits();
+    if mounted.is_none() {
+        wait_ready(&mut native, cancel, device, true)?;
+        let optical_profile = uvrip_scsi::query_current_profile(&mut native)
+            .ok()
+            .flatten();
+        if optical_profile.is_some_and(uvrip_scsi::cdda::is_cd_profile) {
+            let has_audio_tracks =
+                match uvrip_scsi::ScsiCddaTransport::from_transport(Probe(&mut native)) {
+                    Ok(mut cdda_probe) => {
+                        match uvrip_cdda::pregap::read_disc_toc(&mut cdda_probe) {
+                            Ok(toc) => !toc.audio_tracks.is_empty(),
+                            Err(uvrip_cdda::CddaError::NoAudioTracks) => false,
+                            Err(err) => return Err(super::cdda::map_cdda_error(err)),
+                        }
+                    }
+                    Err(err) => return Err(map_optical_open_error(device, &err)),
+                };
+            if has_audio_tracks {
+                let reader = native
+                    .into_optical_reader()
+                    .and_then(uvrip_scsi::ScsiCddaTransport::from_transport)
+                    .map_err(|err| map_optical_open_error(device, &err))?
+                    .with_adapter_limits(adapter_limits);
+                let mut source = super::cdda::CddaSource::Scsi(reader);
+                return super::cdda::rip_cdda_source(&mut source, request, cancel, on_progress);
+            }
+        }
+        let mut probe = ScsiOpticalTransport::from_transport(Probe(&mut native), profile.command)
+            .map_err(|err| map_optical_open_error(device, &err))?
+            .with_adapter_limits(adapter_limits);
+        let total = u64::from(probe.total_sectors());
+        if super::sacd::probe_optical_transport_for_sacd(&mut probe, optical_profile, total) {
+            drop(probe);
+            let reader = native
+                .into_optical_reader()
+                .and_then(|t| ScsiOpticalTransport::from_transport(t, profile.command))
+                .map_err(|err| map_optical_open_error(device, &err))?
+                .with_adapter_limits(adapter_limits);
+            return super::sacd::rip_optical_sacd(
+                reader,
+                total,
+                device,
+                profile,
+                request,
+                cancel,
+                on_progress,
+            );
+        }
+    }
     let session = Session {
         device,
         profile,
@@ -487,6 +550,7 @@ pub(super) fn rip(
     let original = (reader.inquiry_identity(), reader.total_sectors());
     let command = reader.command();
     let needs_prepare = drive.as_ref().is_some_and(|d| d.prepared);
+    let startup_speed_reset = !drive.as_ref().is_some_and(RipDrive::manages_speed);
     let reconnect_request = request.clone();
     let reconnect_cancel = cancel.clone();
     let reader = reader.with_reopen(move || {
@@ -503,9 +567,25 @@ pub(super) fn rip(
             Duration::from_secs(2),
         )
     });
-    let source =
-        open_optical_udf_catalog_from_optical_transport(reader, device, profile, Some(cancel))?;
-    rip_bdmv_source(&source, key, request, coordinator, cancel, on_progress)
+    match open_optical_udf_medium_from_optical_transport(
+        reader,
+        device,
+        profile,
+        Some(cancel),
+        startup_speed_reset,
+    )? {
+        OpticalUdfMedium::Dvda(dvda_src) => {
+            rip_optical_dvda_source(*dvda_src, request, cancel, on_progress)
+        }
+        OpticalUdfMedium::Bdmv(source) => rip_bdmv_source_detailed(
+            source.as_ref(),
+            key,
+            request,
+            coordinator,
+            cancel,
+            on_progress,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -644,15 +724,8 @@ mod tests {
     fn request() -> RipRequest {
         RipRequest {
             device: "/dev/disk3".into(),
-            title_index: 0,
-            output_dir: std::path::PathBuf::new(),
-            keydb: None,
-            playlist: None,
-            expected_selection: None,
-            track_policy: uvrip_domain::TrackSelectionPolicy::default(),
-            audio_pids: None,
-            subtitle_pids: None,
             read_profile: Some(ReadProfile::STANDARD),
+            ..RipRequest::default()
         }
     }
 

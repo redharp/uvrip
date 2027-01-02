@@ -5,7 +5,7 @@
 <h1 align="center">UVRIP engine</h1>
 
 <p align="center">
-  <strong>One Rust executable. Blu-ray in, Matroska out, no re-encode.</strong><br>
+  <strong>One Rust executable. Blu-ray and optical audio in, lossless files out.</strong><br>
   The same <code>uvrip</code> binary serves your terminal, your shell scripts and your app.
 </p>
 
@@ -25,20 +25,20 @@
 Every command is one short-lived process. Every rip is one title, one file.
 
 ```text
- SOURCE  drive (E:, /dev/sr0, /dev/disk4, ioreg:…) · ./disc folder · movie.iso · mock://
+ SOURCE  drive (E:, /dev/sr0, /dev/disk4, ioreg:…) · BDMV/AUDIO_TS dir · ISO · sacd://host · mock://
    │
- READ    mounted filesystem, or UDF over direct SCSI (SPTI · SG_IO · IOKit)
+ READ    mounted filesystem, direct SCSI (SPTI · SG_IO · IOKit), or sacd:// TCP
    │       └─ drive prep (LG, Pioneer) · ECC bisection · speed steps · reconnect check
- UNLOCK  AACS from your local KEYDB.cfg or HK cache          unprotected discs skip this
+ UNLOCK  AACS from local KEYDB.cfg/HK cache · CPPM from local key file  unprotected discs skip this
    │
- SELECT  MPLS playlist → clips → PIDs                 by scan index, or a reused playlist
+ SELECT  MPLS playlist, Audio CD TOC, SACD area or DVD-Audio group       by scan index or playlist
    │
- MUX     M2TS demux → Matroska → .partial → source re-check → atomic commit
+ MUX     M2TS/audio extract → MKV or FLAC/WAV/MKA/M4A/DSF/DFF → .partial → atomic commit
    │
- REPORT  terminal report · NDJSON v1 frames + exit code       verify-mkv checks the file
+ REPORT  terminal report · NDJSON v1 frames + exit code                  verify-mkv checks MKV/MKA
 ```
 
-No network calls, no bundled keys, no external muxer. Nothing leaves your machine.
+No telemetry, no bundled keys, no external muxer. Everything stays local (except `sacd://` when you point UVRIP at your own LAN server).
 
 ## Commands
 
@@ -46,8 +46,8 @@ No network calls, no bundled keys, no external muxer. Nothing leaves your machin
 | --- | --- | --- | --- |
 | `drives` | Which optical drives exist, and their paths? | One JSON document | Identity probe per drive |
 | `scan` | Which titles, tracks and selection IDs? | NDJSON frames | Reads the source |
-| `rip` | Save one title as one MKV | NDJSON frames | Reads, prepares protected discs |
-| `verify-mkv` | Is this Matroska file structurally sound? | JSON report with `--json` only | No |
+| `rip` | Save one title as MKV or lossless audio (`flac`/`wav`/`mka`/`m4a`/`dsf`/`dff`/`iso`) | NDJSON frames | Reads, prepares protected discs |
+| `verify-mkv` | Is this Matroska (`.mkv`/`.mka`) file structurally sound? | JSON report with `--json` only | No |
 | `compatibility` | Can UVRIP open this source? | One JSON document | Opens the source |
 | `check-drive-init` | Is this firmware recognized, with a runtime? | NDJSON traces + result with `--json` | Discovery only, no upload |
 | `init-drive` | Load the runtime, `--prepare-read` sets up the disc | NDJSON traces + result with `--json` | Uploads a checked runtime |
@@ -295,6 +295,8 @@ Names match case-insensitively, `$XDG_*` paths count only when absolute, and a f
 
 `check-keys` and `decrypt-clip` take one explicit `--keydb` or `--hk-cache` and never prepare the drive. Both accept a drive selector or a mount folder. `check-keys` also reads unmounted discs and `.iso` images; `decrypt-clip` needs a mounted disc. Archive limits live in the [HK format notes](crates/disc-keys/HK-FORMAT.md).
 
+For protected DVD-Audio (`AUDIO_TS`) discs, UVRIP also accepts bring-your-own CPPM keys via `--cppm-keys` or `UVRIP_CPPM_KEYS` (directives: `SBOX`, `DEVICE_KEY`, `MEDIA_KEY`, `ALBUM_ID`, `ALBUM_KEY`; see `uvrip help rip`). UVRIP ships no CPPM keys or S-boxes.
+
 ## Storage and atomic output
 
 1. Write `title_00.mkv.partial` beside the destination.
@@ -315,6 +317,7 @@ Scratch defaults to the output directory; `UVRIP_SCRATCH_DIR` moves it. [Storage
 | --- | --- |
 | `UVRIP_KEYDB` | `KEYDB.cfg` path, after `--keydb` |
 | `UVRIP_HK_CACHE` | HK cache archive, after `UVRIP_KEYDB` |
+| `UVRIP_CPPM_KEYS` | Bring-your-own DVD-Audio CPPM key file, after `--cppm-keys` |
 | `UVRIP_READ_PROFILE` | Default read profile; flags win |
 | `UVRIP_SCRATCH_DIR` | Scratch volume for staged clips |
 | `UVRIP_RESERVATION_DIR` | Space reservation ledger (default `$XDG_RUNTIME_DIR/uvrip-space-reservations` or a per-user temp directory) |
@@ -355,17 +358,21 @@ Failure summaries show the first error, a likely cause, the last progress and th
 
 ## Crate map
 
-Thirteen crates under [`crates/`](crates), pure Rust apart from one small IOKit C shim. Only `scsi` and `transport` may use `unsafe`, scoped to OS calls.
+Seventeen crates under [`crates/`](crates), pure Rust apart from one small IOKit C shim. Only `scsi` and `transport` may use `unsafe`, scoped to OS calls.
 
 | Crate | Owns |
 | --- | --- |
 | [`cli`](crates/cli) | Argument parsing, terminal reports, [protocol v1](crates/cli/src/protocol.rs), backends |
-| [`udf`](crates/udf) | Read-only UDF 1.02 to 2.60 with VDS and metadata mirror failover |
+| [`udf`](crates/udf) | Read-only UDF 1.02 to 2.60 with VDS and metadata mirror failover, plus `AUDIO_TS` source reading |
 | [`playlist`](crates/playlist) | MPLS resolution: bounded HDMV VM, static BD-J scan, ambiguity gating |
-| [`bdmv-mux`](crates/bdmv-mux) | Multi-clip BDMV demux and Matroska mux |
-| [`mkv-verify`](crates/mkv-verify) | EBML and elementary-stream structure checks |
+| [`bdmv-mux`](crates/bdmv-mux) | Multi-clip BDMV demux, Matroska mux, and Pure Audio Blu-ray extraction |
+| [`audio-dsp`](crates/audio-dsp) | Pure-Rust FLAC, WAV, MP4/ALAC, DSD-to-PCM decimation, HDCD, pre-emphasis and loudness/DR analysis |
+| [`cdda`](crates/cdda) | Red Book Audio CD TOC/pregap/CD-TEXT, secure multi-pass ripper, C2 inspection, `.cue` and `.log` |
+| [`sacd`](crates/sacd) | SACD ISO/disc reader, DST/DSD extraction, DSF/DFF writers and `sacd://` TCP:2002 client |
+| [`dvda`](crates/dvda) | DVD-Audio `AUDIO_TS` IFO/AOB parser, packed LPCM, clean-room MLP decoder and BYO-key CPPM |
+| [`mkv-verify`](crates/mkv-verify) | EBML and elementary-stream structure checks for `.mkv` and `.mka` |
 | [`disc-keys`](crates/disc-keys) · [`crypto`](crates/crypto) | Local key resolution, unbuffered content reads, AACS primitives |
-| [`scsi`](crates/scsi) | SPTI, `SG_IO` and IOKit pass-through, drive listing, eject |
+| [`scsi`](crates/scsi) | SPTI, `SG_IO` and IOKit pass-through, drive listing, CD-DA reads, eject |
 | [`transport`](crates/transport) | Read profiles, transfer limits, six-stage recovery, leases, space ledger, no-clobber publish |
 | [`drive-init`](crates/drive-init) | LG and Pioneer profiles, 119 checked runtimes, initialization protocols |
 | [`domain`](crates/domain) · [`diag`](crates/diag) | Drive, title and track policy; structured diagnostic events |

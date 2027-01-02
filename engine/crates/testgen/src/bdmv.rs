@@ -20,6 +20,12 @@ pub const PID_VIDEO_EL: u16 = 0x1015;
 pub const PID_AUDIO_TRUEHD: u16 = 0x1100;
 /// Primary PGS subtitle PID.
 pub const PID_SUBTITLE_PGS: u16 = 0x1200;
+/// Synthetic Pure Audio Blu-ray primary LPCM audio PID (`24-bit / 48 kHz 2.0`).
+pub const PID_PURE_AUDIO_LPCM: u16 = 0x1100;
+/// Synthetic Pure Audio Blu-ray Dolby `TrueHD` / Atmos audio PID.
+pub const PID_PURE_AUDIO_TRUEHD: u16 = 0x1101;
+/// Synthetic Pure Audio Blu-ray DTS-HD Master Audio PID.
+pub const PID_PURE_AUDIO_DTS_HD_MA: u16 = 0x1102;
 
 /// MPLS `STN_table` stream entry descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -918,6 +924,519 @@ pub fn bdav_branch_synth() -> BdmvDisc {
 
     BdmvDisc {
         volume_label: "BDAV_BRANCH_SYNTH".to_owned(),
+        files,
+    }
+}
+
+/// Encodes an `MPLS0200` playlist with explicit chapter entry marks
+/// `(play_item_id, mark_timestamp_45khz)` and optional per-PID STN attribute
+/// `format_byte` overrides.
+#[must_use]
+pub fn encode_mpls_with_marks(
+    spec: &MplsSpec,
+    chapter_marks: &[(u16, u32)],
+    format_overrides: &BTreeMap<u16, u8>,
+) -> Vec<u8> {
+    let mut app_info = Vec::new();
+    app_info.extend_from_slice(&14u32.to_be_bytes());
+    app_info.extend_from_slice(&[0u8; 14]);
+
+    let playlist_start: u32 = 40 + app_info.len() as u32;
+
+    let mut pl_body = Vec::new();
+    pl_body.extend_from_slice(&0u16.to_be_bytes());
+    pl_body.extend_from_slice(&(spec.play_items.len() as u16).to_be_bytes());
+    pl_body.extend_from_slice(&(spec.sub_paths.len() as u16).to_be_bytes());
+
+    for item in &spec.play_items {
+        encode_play_item_with_formats(&mut pl_body, item, format_overrides);
+    }
+    for sp in &spec.sub_paths {
+        encode_sub_path(&mut pl_body, sp);
+    }
+
+    let mut playlist_section = Vec::with_capacity(4 + pl_body.len());
+    playlist_section.extend_from_slice(&(pl_body.len() as u32).to_be_bytes());
+    playlist_section.extend_from_slice(&pl_body);
+
+    let mark_start = playlist_start + playlist_section.len() as u32;
+    let mut mark_body = Vec::new();
+    mark_body.extend_from_slice(&(chapter_marks.len() as u16).to_be_bytes());
+    for &(play_item_id, mark_ts) in chapter_marks {
+        mark_body.push(0); // reserved
+        mark_body.push(1); // mark_type = entry mark (chapter)
+        mark_body.extend_from_slice(&play_item_id.to_be_bytes());
+        mark_body.extend_from_slice(&mark_ts.to_be_bytes());
+        mark_body.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        mark_body.extend_from_slice(&0u32.to_be_bytes());
+    }
+    let mut mark_section = Vec::with_capacity(4 + mark_body.len());
+    mark_section.extend_from_slice(&(mark_body.len() as u32).to_be_bytes());
+    mark_section.extend_from_slice(&mark_body);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"MPLS0200");
+    out.extend_from_slice(&playlist_start.to_be_bytes());
+    out.extend_from_slice(&mark_start.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&[0u8; 20]);
+    out.extend_from_slice(&app_info);
+    out.extend_from_slice(&playlist_section);
+    out.extend_from_slice(&mark_section);
+    out
+}
+
+fn encode_play_item_with_formats(
+    pl_body: &mut Vec<u8>,
+    item: &PlayItemSpec,
+    format_overrides: &BTreeMap<u16, u8>,
+) {
+    let mut pi = Vec::new();
+    let mut clip_id = [b'0'; 5];
+    let src = item.clip_name.as_bytes();
+    let copy_len = src.len().min(5);
+    clip_id[..copy_len].copy_from_slice(&src[..copy_len]);
+    pi.extend_from_slice(&clip_id);
+    pi.extend_from_slice(b"M2TS");
+    let cc_word = u16::from(item.connection_condition & 0x0F);
+    pi.extend_from_slice(&cc_word.to_be_bytes());
+    pi.push(0); // ref_to_stc_id
+    pi.extend_from_slice(&item.in_time.to_be_bytes());
+    pi.extend_from_slice(&item.out_time.to_be_bytes());
+    pi.extend_from_slice(&[0u8; 8]); // UO_mask_table
+    pi.push(0); // random_access_flag
+    pi.push(0); // still_mode
+    pi.extend_from_slice(&0u16.to_be_bytes()); // still_time
+
+    let mut stn = Vec::new();
+    stn.extend_from_slice(&0u16.to_be_bytes());
+    stn.push(item.video_streams.len() as u8);
+    stn.push(item.audio_streams.len() as u8);
+    stn.push(item.pg_streams.len() as u8);
+    stn.extend_from_slice(&[0u8; 5]);
+    stn.extend_from_slice(&[0u8; 4]);
+    for stream in item
+        .video_streams
+        .iter()
+        .chain(item.audio_streams.iter())
+        .chain(item.pg_streams.iter())
+    {
+        let fmt = format_overrides.get(&stream.pid).copied().unwrap_or(0x11);
+        stn.push(9);
+        stn.push(1);
+        stn.extend_from_slice(&stream.pid.to_be_bytes());
+        stn.extend_from_slice(&[0u8; 6]);
+        stn.push(5);
+        stn.push(stream.coding_type);
+        stn.push(fmt);
+        stn.extend_from_slice(&stream.lang);
+    }
+    pi.extend_from_slice(&(stn.len() as u16).to_be_bytes());
+    pi.extend_from_slice(&stn);
+
+    pl_body.extend_from_slice(&(pi.len() as u16).to_be_bytes());
+    pl_body.extend_from_slice(&pi);
+}
+
+#[derive(Default)]
+struct SimpleBitWriter {
+    bytes: Vec<u8>,
+    bit_pos: usize,
+}
+
+impl SimpleBitWriter {
+    fn push_bits(&mut self, value: u32, count: usize) {
+        for shift in (0..count).rev() {
+            let bit = ((value >> shift) & 1) as u8;
+            let byte_idx = self.bit_pos / 8;
+            let bit_idx = 7 - (self.bit_pos % 8);
+            if byte_idx >= self.bytes.len() {
+                self.bytes.push(0);
+            }
+            self.bytes[byte_idx] |= bit << bit_idx;
+            self.bit_pos += 1;
+        }
+    }
+
+    fn finish_padded_to(mut self, total_bytes: usize) -> Vec<u8> {
+        if self.bytes.len() < total_bytes {
+            self.bytes.resize(total_bytes, 0);
+        }
+        self.bytes
+    }
+}
+
+fn build_synth_dts_core_512_48khz(frame_size: usize) -> Vec<u8> {
+    let mut bw = SimpleBitWriter::default();
+    bw.push_bits(0x7FFE_8001, 32); // DTS core sync
+    bw.push_bits(1, 1); // FTYPE = normal
+    bw.push_bits(31, 5); // SHORT
+    bw.push_bits(0, 1); // CPF = 0
+    bw.push_bits(15, 7); // NBLKS = 16 (512 samples)
+    bw.push_bits((frame_size - 1) as u32, 14); // FSIZE
+    bw.push_bits(9, 6); // AMODE = 5ch (3/2)
+    bw.push_bits(13, 4); // SFREQ = 48 kHz
+    bw.push_bits(24, 5); // RATE = 1536 kbps
+    bw.push_bits(0, 10);
+    bw.push_bits(1, 2); // LFF = LFE present (5.1)
+    bw.finish_padded_to(frame_size)
+}
+
+fn build_synth_xll_header(logical_frame_size: usize, chunk_len: usize) -> Vec<u8> {
+    let mut bw = SimpleBitWriter::default();
+    bw.push_bits(0x41A2_9547, 32); // XLL sync
+    bw.push_bits(0, 4); // nVersion
+    bw.push_bits(15, 8); // nHeaderSize = 16
+    bw.push_bits(15, 5); // nBits4FrameFsize = 16
+    bw.push_bits((logical_frame_size - 1) as u32, 16);
+    bw.push_bits(0, 4); // nNumChSetsInFrame = 1
+    bw.finish_padded_to(chunk_len)
+}
+
+fn build_synth_dts_exss_xll(
+    max_sr_code: u8,
+    bit_resolution: u8,
+    total_channels: u8,
+    xll_sync_present: bool,
+    xll_delay_nframes: u32,
+    xll_sync_offset: usize,
+    xll_payload: &[u8],
+) -> Vec<u8> {
+    let mut ad = SimpleBitWriter::default();
+    ad.push_bits(0, 9); // placeholder nuAssetDescriptFsize
+    ad.push_bits(0, 3); // nuAssetIndex
+    ad.push_bits(0, 1); // bAssetTypeDescrPresent
+    ad.push_bits(0, 1); // bLanguageDescrPresent
+    ad.push_bits(0, 1); // bInfoTextPresent
+    ad.push_bits(u32::from(bit_resolution - 1), 5);
+    ad.push_bits(u32::from(max_sr_code), 4);
+    ad.push_bits(u32::from(total_channels - 1), 8);
+    ad.push_bits(1, 1); // bOne2OneMapChannels2Speakers
+    if total_channels > 2 {
+        ad.push_bits(0, 1); // bEmbeddedStereoFlag
+        ad.push_bits(0, 1); // bEmbeddedSixChFlag
+        ad.push_bits(0, 1); // bSpkrMaskEnabled
+    }
+    ad.push_bits(0, 3); // nuNumSpkrRemapSets
+    ad.push_bits(0, 1); // bDRCCoefPresent
+    ad.push_bits(0, 1); // bDialNormPresent
+    ad.push_bits(0, 2); // nuCodingMode = 0
+    ad.push_bits(0x020, 12); // EXSS_XLL
+    ad.push_bits((xll_payload.len() - 1) as u32, 16);
+    ad.push_bits(u32::from(xll_sync_present), 1);
+    if xll_sync_present {
+        ad.push_bits(4, 4); // nuPeakBRSmoothingBufSize
+        ad.push_bits(7, 5); // nuBits4XLLDelay = 8 bits
+        ad.push_bits(xll_delay_nframes, 8);
+        ad.push_bits(xll_sync_offset as u32, 16);
+    }
+    let descr_bytes = ad.bit_pos.div_ceil(8);
+    let mut raw_ad = ad.finish_padded_to(descr_bytes);
+    let mut ad_len_bits = SimpleBitWriter::default();
+    ad_len_bits.push_bits((descr_bytes - 1) as u32, 9);
+    let patched = ad_len_bits.finish_padded_to(2);
+    raw_ad[0] = patched[0];
+    raw_ad[1] = (raw_ad[1] & 0x7F) | (patched[1] & 0x80);
+
+    let header_size_bytes = 24 + descr_bytes;
+    let total_frame_bytes = header_size_bytes + xll_payload.len();
+    let mut exss = SimpleBitWriter::default();
+    exss.push_bits(0x6458_2025, 32); // EXSS sync
+    exss.push_bits(0, 8); // UserDefinedBits
+    exss.push_bits(0, 2); // nExtSSIndex
+    exss.push_bits(0, 1); // bHeaderSizeType = 0
+    exss.push_bits((header_size_bytes - 1) as u32, 8);
+    exss.push_bits((total_frame_bytes - 1) as u32, 16);
+    exss.push_bits(1, 1); // bStaticFieldsPresent
+    exss.push_bits(2, 2); // nuRefClockCode = 48 kHz
+    exss.push_bits(0, 3); // nuExSSFrameDurationCode = 512
+    exss.push_bits(0, 1); // bTimeStampFlag
+    exss.push_bits(0, 3); // nuNumAudioPresnt = 1
+    exss.push_bits(0, 3); // nuNumAssets = 1
+    exss.push_bits(1, 1); // active ExSS mask
+    exss.push_bits(1, 8); // active asset mask
+    exss.push_bits(0, 1); // bMixMetadataEnbl
+    exss.push_bits((xll_payload.len() - 1) as u32, 16);
+    for &b in &raw_ad {
+        exss.push_bits(u32::from(b), 8);
+    }
+    let mut frame = exss.finish_padded_to(header_size_bytes);
+    frame.extend_from_slice(xll_payload);
+    frame
+}
+
+fn build_synth_ac3_5_1_48khz() -> Vec<u8> {
+    let mut frame = vec![0u8; 128];
+    frame[0] = 0x0B;
+    frame[1] = 0x77;
+    frame[4] = 0x00; // fscod=0 (48 kHz), frmsizecod=0 (128 bytes)
+    frame[5] = 8 << 3; // bsid=8
+    frame[6] = 0b1110_0001; // acmod=7 (3/2) + lfeon=1 (5.1)
+    frame
+}
+
+fn build_synth_lpcm_24bit_stereo_48khz_pes(
+    start_sample: u64,
+    sample_frames: usize,
+    chapter_samples: u64,
+) -> Vec<u8> {
+    let payload_len = (sample_frames * 2 * 3) as u16;
+    let mut out = Vec::with_capacity(4 + usize::from(payload_len));
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.push((3u8 << 4) | 1u8); // stereo (2.0), 48 kHz
+    out.push(3u8 << 6); // 24-bit signed BE
+
+    let scale = 8_388_607.0_f64;
+    for offset in 0..sample_frames {
+        let global_idx = start_sample + offset as u64;
+        let ch_idx = global_idx / chapter_samples;
+        let local_idx = global_idx % chapter_samples;
+        let t = (local_idx as f64) / 48_000.0;
+        let (freq_hz, amp) = match ch_idx {
+            0 => (440.0, 0.50),
+            1 => {
+                // Dynamic envelope so chapter 1 has measurably higher crest factor.
+                let env = if (local_idx / 480).is_multiple_of(8) {
+                    0.75
+                } else {
+                    0.12
+                };
+                (660.0, env)
+            }
+            _ => {
+                let env = if (local_idx / 240).is_multiple_of(12) {
+                    0.85
+                } else {
+                    0.08
+                };
+                (880.0, env)
+            }
+        };
+        let phase = 2.0 * std::f64::consts::PI * freq_hz * t;
+        let left = (phase.sin() * amp * scale).round() as i32;
+        let right = ((phase + 0.35).sin() * amp * scale).round() as i32;
+        for sample in [left, right] {
+            let be = sample.to_be_bytes();
+            out.extend_from_slice(&be[1..4]);
+        }
+    }
+    out
+}
+
+/// Builds a synthetic unencrypted Pure Audio Blu-ray (HFPA / BD-Audio) disc:
+/// - Main playlist `BDMV/PLAYLIST/00001.mpls`: 1 `PlayItem` (`00001.m2ts`,
+///   exact `1.5 s` duration) with **3 chapters** (`0.0 s`, `0.5 s`, `1.0 s`)
+///   so every chapter is `>= 400 ms` for valid DR14 + EBU R128 LUFS metering.
+/// - Minimal static MPEG-2 1080p video on `PID_VIDEO_BL` (`0x1011`)
+/// - **24-bit / 48 kHz LPCM 2.0** on `PID_PURE_AUDIO_LPCM` (`0x1100`) with
+///   distinct waveforms per chapter
+/// - **Dolby `TrueHD` / Atmos + interleaved AC-3 core** on
+///   `PID_PURE_AUDIO_TRUEHD` (`0x1101`) with continuous MAT `output_timing`
+/// - **DTS-HD Master Audio (96 kHz XLL PBR)** on `PID_PURE_AUDIO_DTS_HD_MA`
+///   (`0x1102`) with multi-AU XLL PBR frames crossing chapter 1's boundary
+/// - Valid `BDMV/CLIPINF/00001.clpi`, `BDMV/META/DL/bdmt_eng.xml`, and
+///   `BDMV/index.bdmv`
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_pure_audio_bdmv_fixture() -> BdmvDisc {
+    const IN_TIME_45KHZ: u32 = 45_056; // EP_map 256-tick aligned
+    const CHAPTER_TICKS_45KHZ: u32 = 22_500; // exact 0.500_000_000 s
+    const TOTAL_TICKS_45KHZ: u32 = CHAPTER_TICKS_45KHZ * 3; // exact 1.500_000_000 s
+    const OUT_TIME_45KHZ: u32 = IN_TIME_45KHZ + TOTAL_TICKS_45KHZ;
+    const IN_TIME_90KHZ: u64 = (IN_TIME_45KHZ as u64) * 2;
+    const CHAPTER_SAMPLES_48K: u64 = 24_000; // 0.5 s @ 48 kHz
+
+    // Collect (pts_90khz, order_tiebreaker, pid, stream_id, payload) so all streams
+    // are interleaved chronologically like a real BDAV .m2ts clip.
+    let mut events: Vec<(u64, u8, u16, u8, Vec<u8>)> = Vec::new();
+
+    // 1. Minimal static MPEG-2 1080p still frames (1 per chapter).
+    for ch in 0u32..3 {
+        let pts_90k = IN_TIME_90KHZ + u64::from(ch) * u64::from(CHAPTER_TICKS_45KHZ) * 2;
+        let mpeg2_frame = vec![
+            0x00, 0x00, 0x01, 0xB3, // sequence_header_code
+            0x78, 0x04, 0x38, 0x13, // 1920x1080, aspect 16:9, 24fps
+            0xFF, 0xFF, 0xE0, 0x20, // bitrate + vbv
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00, // I-picture header
+            0x00, 0x00, 0x01, 0x01, 0xAA, ch as u8, // slice 1
+        ];
+        events.push((pts_90k, 0, PID_VIDEO_BL, 0xE0, mpeg2_frame));
+    }
+
+    // 2. 24-bit / 48 kHz LPCM 2.0 (300 x 5ms packets = 72,000 samples = 1.500 s).
+    for pkt_idx in 0u64..300 {
+        let start_sample = pkt_idx * 240;
+        let pts_90k = IN_TIME_90KHZ + pkt_idx * 450;
+        let payload =
+            build_synth_lpcm_24bit_stereo_48khz_pes(start_sample, 240, CHAPTER_SAMPLES_48K);
+        events.push((pts_90k, 1, PID_PURE_AUDIO_LPCM, 0xBD, payload));
+    }
+
+    // 3. Dolby TrueHD 48 kHz (1800 AUs = 72,000 samples = 1.500 s, 10 AUs per PES)
+    //    with Major Sync every 40 AUs and interleaved AC-3 5.1 core every 4 PES.
+    let ac3_core = build_synth_ac3_5_1_48khz();
+    for group in 0u64..180 {
+        let pts_90k = IN_TIME_90KHZ + group * 750;
+        let mut pes_payload = Vec::new();
+        if group.is_multiple_of(4) {
+            pes_payload.extend_from_slice(&ac3_core);
+        }
+        for sub in 0u64..10 {
+            let au_idx = group * 10 + sub;
+            let is_major = au_idx.is_multiple_of(40);
+            let input_timing = 1000u16.wrapping_add((au_idx as u16).wrapping_mul(40));
+            let output_timing = input_timing.wrapping_add(360);
+            let au = build_truehd_access_unit(
+                is_major,
+                0, // 48 kHz (40 samples/AU)
+                input_timing,
+                SubstreamBuildConfig {
+                    has_restart_header: is_major,
+                    output_timing,
+                    max_matrix_chan: 1,
+                    crc_present: true,
+                    corrupt_restart_crc_xor: 0,
+                    corrupt_parity_xor: 0,
+                    corrupt_substream_crc_xor: 0,
+                },
+                0,
+            );
+            pes_payload.extend_from_slice(&au);
+        }
+        events.push((pts_90k, 2, PID_PURE_AUDIO_TRUEHD, 0xBD, pes_payload));
+    }
+
+    // 4. DTS-HD MA (48 kHz core 512 samples/frame + 96 kHz 24-bit 6ch EXSS XLL).
+    //    Even frames open a 64-byte XLL frame (32 bytes carried, 32 remaining_pbr);
+    //    odd frames carry the 32-byte continuation (closing PBR to 0). Frame 46
+    //    (490.67 ms) leaves PBR open across the 500 ms chapter 1 mark so Frame 47
+    //    stays in chapter 0 and chapter 1 cleanly starts on Frame 48!
+    let dts_core = build_synth_dts_core_512_48khz(96);
+    let xll_open_chunk = build_synth_xll_header(64, 32);
+    let xll_cont_chunk = vec![0x5Au8; 32];
+    let exss_open = build_synth_dts_exss_xll(13, 24, 6, true, 1, 0, &xll_open_chunk);
+    let exss_cont = build_synth_dts_exss_xll(13, 24, 6, false, 0, 0, &xll_cont_chunk);
+
+    for frame_idx in 0u64..140 {
+        let pts_90k = IN_TIME_90KHZ + frame_idx * 960;
+        let mut combined = Vec::with_capacity(dts_core.len() + exss_open.len());
+        combined.extend_from_slice(&dts_core);
+        if frame_idx.is_multiple_of(2) {
+            combined.extend_from_slice(&exss_open);
+        } else {
+            combined.extend_from_slice(&exss_cont);
+        }
+        events.push((pts_90k, 3, PID_PURE_AUDIO_DTS_HD_MA, 0xBD, combined));
+    }
+
+    events.sort_by_key(|&(pts, order, _, _, _)| (pts, order));
+
+    let mut m2ts = Vec::new();
+    let mut arrival = 1000u32;
+    let mut assoc_table_cc = 0u8;
+    let mut program_map_cc = 0u8;
+    let mut cc_by_pid: BTreeMap<u16, u8> = BTreeMap::new();
+
+    let pat = [
+        0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    push_bdav_ts_packets(&mut m2ts, 0x0000, &mut assoc_table_cc, &mut arrival, &pat);
+
+    // PMT listing MPEG-2 0x1011, LPCM 0x1100, TrueHD 0x1101, DTS-HD MA 0x1102.
+    let pmt = [
+        0x00, 0x02, 0xB0, 0x20, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x11, 0xF0, 0x00, 0x02, 0xF0,
+        0x11, 0xF0, 0x00, 0x80, 0xF1, 0x00, 0xF0, 0x00, 0x83, 0xF1, 0x01, 0xF0, 0x00, 0x86, 0xF1,
+        0x02, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    push_bdav_ts_packets(&mut m2ts, 0x0100, &mut program_map_cc, &mut arrival, &pmt);
+
+    let mut ep_entries = Vec::new();
+    for (pts_90k, _, pid, stream_id, payload) in events {
+        if pid == PID_VIDEO_BL && ep_entries.is_empty() {
+            ep_entries.push(EpMapEntry {
+                pts_45khz: IN_TIME_45KHZ,
+                spn: (m2ts.len() / BDAV_PACKET_SIZE) as u32,
+            });
+        }
+        let cc = cc_by_pid.entry(pid).or_insert(0);
+        let pes = build_pes_packet(stream_id, pts_90k, &payload);
+        push_bdav_ts_packets(&mut m2ts, pid, cc, &mut arrival, &pes);
+    }
+
+    let clpi = encode_clpi(PID_VIDEO_BL, &ep_entries);
+
+    let spec = MplsSpec {
+        play_items: vec![PlayItemSpec {
+            clip_name: "00001".to_owned(),
+            connection_condition: 1,
+            in_time: IN_TIME_45KHZ,
+            out_time: OUT_TIME_45KHZ,
+            video_streams: vec![StnStream {
+                pid: PID_VIDEO_BL,
+                coding_type: 0x02, // MPEG-2 still video
+                lang: *b"und",
+            }],
+            audio_streams: vec![
+                StnStream {
+                    pid: PID_PURE_AUDIO_LPCM,
+                    coding_type: 0x80, // LPCM 24-bit / 48 kHz 2.0
+                    lang: *b"eng",
+                },
+                StnStream {
+                    pid: PID_PURE_AUDIO_TRUEHD,
+                    coding_type: 0x83, // Dolby TrueHD / Atmos
+                    lang: *b"eng",
+                },
+                StnStream {
+                    pid: PID_PURE_AUDIO_DTS_HD_MA,
+                    coding_type: 0x86, // DTS-HD Master Audio
+                    lang: *b"eng",
+                },
+            ],
+            pg_streams: Vec::new(),
+        }],
+        sub_paths: Vec::new(),
+    };
+
+    let chapter_marks = [
+        (0u16, IN_TIME_45KHZ),
+        (0u16, IN_TIME_45KHZ + CHAPTER_TICKS_45KHZ),
+        (0u16, IN_TIME_45KHZ + CHAPTER_TICKS_45KHZ * 2),
+    ];
+    let mut format_overrides = BTreeMap::new();
+    format_overrides.insert(PID_VIDEO_BL, 0x41); // 1080p, 23.976 fps
+    format_overrides.insert(PID_PURE_AUDIO_LPCM, 0x31); // 2.0 stereo, 48 kHz
+    format_overrides.insert(PID_PURE_AUDIO_TRUEHD, 0x61); // multi-ch, 48 kHz
+    format_overrides.insert(PID_PURE_AUDIO_DTS_HD_MA, 0x6E); // multi-ch, 48/96 kHz
+    let mpls = encode_mpls_with_marks(&spec, &chapter_marks, &format_overrides);
+
+    let bdmt_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<disclib xmlns="urn:BDA:bdmv;disclib" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <di:discinfo xmlns:di="urn:BDA:bdmv;discinfo">
+    <di:title>
+      <di:name>Synthetic Pure Audio Album</di:name>
+      <di:creator>Test Ensemble</di:creator>
+    </di:title>
+    <di:description>
+      <di:tableOfContents>
+        <di:titleName titleNumber="1">High Fidelity Pure Audio Suite</di:titleName>
+      </di:tableOfContents>
+    </di:description>
+  </di:discinfo>
+</disclib>
+"#
+    .to_vec();
+
+    let mut files = BTreeMap::new();
+    files.insert("BDMV/PLAYLIST/00001.mpls".to_owned(), mpls);
+    files.insert("BDMV/CLIPINF/00001.clpi".to_owned(), clpi);
+    files.insert("BDMV/STREAM/00001.m2ts".to_owned(), m2ts);
+    files.insert("BDMV/META/DL/bdmt_eng.xml".to_owned(), bdmt_xml);
+    files.insert("BDMV/index.bdmv".to_owned(), b"INDX0200SYNTHETIC".to_vec());
+
+    BdmvDisc {
+        volume_label: "PURE_AUDIO_BD_SYNTH".to_owned(),
         files,
     }
 }

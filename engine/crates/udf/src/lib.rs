@@ -6,6 +6,7 @@
 
 pub mod bdmv_source;
 pub mod descriptors;
+pub mod dvda_source;
 pub mod error;
 pub mod volume;
 
@@ -26,6 +27,7 @@ pub use descriptors::{
     TAG_FID, TAG_FSD, TAG_IE, TAG_IUVD, TAG_LVD, TAG_LVID, TAG_PD, TAG_PVD, TAG_TD, TAG_TE,
     TAG_USD, TAG_VDP,
 };
+pub use dvda_source::{UdfDvdaSource, DEFAULT_AOB_CHUNK_SECTORS};
 pub use error::UdfError;
 pub use volume::{
     ChunkRereadAction, FileSectorReader, SectorReader, SliceSectorReader, TransportSectorReader,

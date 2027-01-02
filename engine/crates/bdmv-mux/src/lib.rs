@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio_extract;
 pub mod clpi;
 pub mod dts;
 pub mod dv_stdl;

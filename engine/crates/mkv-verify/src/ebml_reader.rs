@@ -42,6 +42,12 @@ pub const ID_CUE_TIME: u32 = 0xB3;
 pub const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
 pub const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
 
+pub const ID_TAGS: u32 = 0x1254_C367;
+pub const ID_TAG: u32 = 0x7373;
+pub const ID_SIMPLE_TAG: u32 = 0x67C8;
+pub const ID_TAG_NAME: u32 = 0x45A3;
+pub const ID_TAG_STRING: u32 = 0x4487;
+
 /// Parsed `BlockAdditionMapping` record.
 #[derive(Debug, Clone)]
 pub struct ParsedBlockAdditionMapping {
@@ -106,12 +112,15 @@ pub struct SegmentMetadata {
     pub timestamp_scale_ns: Option<u64>,
     pub tracks: Vec<ParsedTrack>,
     pub cluster_positions: Vec<u64>,
+    pub tags: Vec<(String, String)>,
 }
 
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CUE_POINT_BYTES: usize = 256 * 1024;
+const MAX_TAGS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRACKS: usize = 1024;
+const MAX_TAGS: usize = 4096;
 const MAX_CLUSTER_POSITIONS: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -183,6 +192,7 @@ impl<R: Read + Seek> MatroskaReader<R> {
             timestamp_scale_ns: None,
             tracks: Vec::new(),
             cluster_positions: Vec::new(),
+            tags: Vec::new(),
         };
         let mut buffer = Vec::new();
         let mut remaining_track_bytes = MAX_METADATA_BYTES;
@@ -248,6 +258,10 @@ impl<R: Read + Seek> MatroskaReader<R> {
                         }
                     }
                 }
+                ID_TAGS => {
+                    let data = self.payload(element, &mut buffer, MAX_TAGS_BYTES)?;
+                    parse_tags(data, as_usize(element.payload), &mut metadata.tags)?;
+                }
                 _ => self.seek_to(element.end)?,
             }
         }
@@ -269,6 +283,7 @@ impl<R: Read + Seek> MatroskaReader<R> {
             timestamp_scale_ns: None,
             tracks: Vec::new(),
             cluster_positions: Vec::new(),
+            tags: Vec::new(),
         };
         let mut buffer = Vec::new();
         let mut remaining_track_bytes = MAX_METADATA_BYTES;
@@ -298,6 +313,10 @@ impl<R: Read + Seek> MatroskaReader<R> {
                         .cluster_positions
                         .push(element.start - self.segment.payload);
                     self.seek_to(element.end)?;
+                }
+                ID_TAGS => {
+                    let data = self.payload(element, &mut buffer, MAX_TAGS_BYTES)?;
+                    parse_tags(data, as_usize(element.payload), &mut result.tags)?;
                 }
                 _ => self.seek_to(element.end)?,
             }
@@ -781,6 +800,62 @@ fn parse_cue_point(
             cue_time,
             cue_cluster_position,
         });
+    }
+    Ok(())
+}
+
+fn parse_tags(
+    payload: &[u8],
+    base: usize,
+    tags: &mut Vec<(String, String)>,
+) -> Result<(), VerifyError> {
+    let mut cur = Cursor::new(payload, base);
+    while !cur.is_empty() {
+        let (id, _, data) = cur.read_element()?;
+        let data_abs = base + (cur.pos - data.len());
+        if id == ID_TAG {
+            parse_tag_entry(data, data_abs, tags)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_tag_entry(
+    payload: &[u8],
+    base: usize,
+    tags: &mut Vec<(String, String)>,
+) -> Result<(), VerifyError> {
+    let mut cur = Cursor::new(payload, base);
+    while !cur.is_empty() {
+        let (id, _, data) = cur.read_element()?;
+        let data_abs = base + (cur.pos - data.len());
+        if id == ID_SIMPLE_TAG {
+            parse_simple_tag(data, data_abs, tags)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_simple_tag(
+    payload: &[u8],
+    base: usize,
+    tags: &mut Vec<(String, String)>,
+) -> Result<(), VerifyError> {
+    let mut name: Option<String> = None;
+    let mut value = String::new();
+    let mut cur = Cursor::new(payload, base);
+    while !cur.is_empty() {
+        let (id, _, data) = cur.read_element()?;
+        match id {
+            ID_TAG_NAME => name = Some(decode_string(data)),
+            ID_TAG_STRING => value = decode_string(data),
+            _ => {}
+        }
+    }
+    if let Some(tag_name) = name {
+        if tags.len() < MAX_TAGS {
+            tags.push((tag_name, value));
+        }
     }
     Ok(())
 }
